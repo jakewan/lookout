@@ -83,6 +83,12 @@ type Reader struct {
 	token    string
 	tokenErr string
 
+	// loginAsked says whose token this is has been asked of github.com, once
+	// per invocation, as the token is.
+	loginAsked bool
+	login      string
+	loginErr   *failure
+
 	// waits are the pauses taken before trying again a request the network
 	// was not ready for. They are spent once per reader, which serves every
 	// github input of one read, not once per request: deadline, set at the first such failure, is where their sum

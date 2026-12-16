@@ -10,14 +10,14 @@ It is the data layer: it emits a readout for a renderer to consume. `lookout vie
 
 ## Status and layout
 
-Early. `lookout read --json`, `lookout show`, `lookout view` and `lookout unplaced` report on supplied files, local git repositories, GitHub and Claude Code sessions; `read --json` also publishes the replies owed that `awaiting.v1` files supply, whose inputs' health `show` and `view` report though they do not draw the entries yet; `adopt`, `move`, `remove`, `rename`, `order`, `complete` and `delete` edit the configuration file, and `dismiss` writes state, each recording a gesture; `snapshot` records a daily baseline in state.
+Early. `lookout read --json`, `lookout show`, `lookout view` and `lookout unplaced` report on supplied files, local git repositories, GitHub and Claude Code sessions; `read --json` also publishes the replies owed that `awaiting.v1` files supply and that lookout reads on GitHub, whose inputs' health `show` and `view` report though they do not draw the entries yet; `adopt`, `move`, `remove`, `rename`, `order`, `complete` and `delete` edit the configuration file, and `dismiss` writes state, each recording a gesture; `snapshot` records a daily baseline in state.
 
 ```
 cmd/lookout/              # binary entry point and its behavior specs
 schema/                   # the published contracts, embedded so lookout enforces the same files
 internal/config/          # locating, loading, and editing one setting's configuration file
 internal/git/             # reading local branches of owner-fenced git repositories
-internal/github/          # reading owner-fenced pull requests and issues on github.com
+internal/github/          # reading owner-fenced pull requests and issues on github.com, and the replies owed there
 internal/claudecode/      # reading owner-fenced Claude Code sessions, one item per repository and branch
 internal/execpath/        # finding an executable on the invocation's own PATH
 internal/fsx/             # the one rule filesystem errors are sorted by

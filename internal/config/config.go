@@ -65,8 +65,9 @@ const (
 	// KindSupplied is a file an outside supplier writes in the supplied.v1
 	// contract.
 	KindSupplied = "supplied"
-	// KindAwaiting is a file an outside supplier writes in the awaiting.v1
-	// contract: replies the user owes, which feed no workstream.
+	// KindAwaiting is replies the user owes, which feed no workstream: read
+	// live from a forge, or from a file an outside supplier writes in the
+	// awaiting.v1 contract.
 	KindAwaiting = "awaiting"
 	// KindGit is the local branches of git repositories, read live.
 	KindGit = "git"
@@ -76,6 +77,10 @@ const (
 	// configuration directories, read live.
 	KindClaudeCode = "claude_code"
 )
+
+// ForgeGitHub is the one forge an awaiting input's forge key may name:
+// github.com, read live with the token a github input uses.
+const ForgeGitHub = "github"
 
 // Input is one expected input. Supplied is an absolute path. Repos are paths or
 // glob patterns, and ConfigDirs paths, exactly as the configuration writes
@@ -92,6 +97,11 @@ type Input struct {
 	IgnoreBranches []string
 	ConfigDirs     []string
 	Dir            string
+	// Forge is the forge an awaiting input's replies owed are read from live,
+	// or empty for one read from its supplier's file. Left out of JSON when
+	// unset, so a day's baseline digest of the inputs is the one it was before
+	// the key existed.
+	Forge string `json:",omitempty"`
 	// ReposMayBeEmpty says a git input's patterns may find no repository, so
 	// one that finds none under a directory that exists is no failure. Left
 	// out of JSON when unset, so a day's baseline digest of the inputs is the
@@ -547,6 +557,7 @@ type inputFile struct {
 	Repos          []string `yaml:"repos"`
 	IgnoreBranches []string `yaml:"ignore_branches"`
 	ConfigDirs     []string `yaml:"config_dirs"`
+	Forge          string   `yaml:"forge"`
 	// ReposMayBeEmpty and Windowed are kept apart from false while unwritten,
 	// so a kind each does not apply to refuses it whatever value it carries.
 	ReposMayBeEmpty *bool `yaml:"repos_may_be_empty"`
@@ -632,18 +643,34 @@ func parse(data []byte, path string) (*Config, error) {
 		if slices.ContainsFunc(cfg.Inputs, func(i Input) bool { return i.Name == in.Name }) {
 			return nil, fmt.Errorf("input %q is listed twice", in.Name)
 		}
+		// Strict decoding refuses only a key no kind takes, so a key one kind
+		// takes is refused on every other here, a kind added later included.
+		if in.Forge != "" && in.Kind != "" && in.Kind != KindAwaiting {
+			return nil, fmt.Errorf("input %q is kind %s, so forge applies only to kind awaiting: remove it", in.Name, in.Kind)
+		}
 		switch in.Kind {
 		case "":
-			return nil, fmt.Errorf("input %q needs kind: supplied, for a file an outside tool writes, awaiting, for a file of replies owed an outside tool writes, git, for local repositories, github, for pull requests and issues on github.com, or claude_code, for Claude Code sessions", in.Name)
+			return nil, fmt.Errorf("input %q needs kind: supplied, for a file an outside tool writes, awaiting, for replies owed, from github.com or a file an outside tool writes, git, for local repositories, github, for pull requests and issues on github.com, or claude_code, for Claude Code sessions", in.Name)
 		case KindSupplied:
 		case KindAwaiting:
-			// An awaiting file holds no items, so nothing is offered from it and
-			// an empty one is a quiet day rather than a fault.
+			// An awaiting input holds no items, so nothing is offered from it and
+			// having none is a quiet day rather than a fault.
 			if in.ExpectRecords {
-				return nil, fmt.Errorf("input %q is kind awaiting, and an empty awaiting file is a quiet day: remove expect_records", in.Name)
+				return nil, fmt.Errorf("input %q is kind awaiting, and having nothing owed is a quiet day: remove expect_records", in.Name)
 			}
 			if in.Windowed != nil {
 				return nil, fmt.Errorf("input %q is kind awaiting, which offers nothing as unplaced, so windowed applies only to kind supplied: remove it", in.Name)
+			}
+			if in.Forge != "" {
+				asks, asksErr := forgeAwaitingInput(in, cfg.ForgeOwners)
+				if asksErr != nil {
+					return nil, asksErr
+				}
+				if at := slices.IndexFunc(cfg.Inputs, func(i Input) bool { return i.Forge == asks.Forge }); at >= 0 {
+					return nil, fmt.Errorf("inputs %q and %q both read %s's replies owed, so each would be listed twice: keep one", cfg.Inputs[at].Name, in.Name, asks.Forge)
+				}
+				cfg.Inputs = append(cfg.Inputs, asks)
+				continue
 			}
 		case KindGit:
 			git, gitErr := gitInput(in, base)
@@ -688,6 +715,9 @@ func parse(data []byte, path string) (*Config, error) {
 			return nil, fmt.Errorf("input %q is kind %s, so repos_may_be_empty applies only to kind git: remove it", in.Name, in.Kind)
 		}
 		if in.Supplied == "" {
+			if in.Kind == KindAwaiting {
+				return nil, fmt.Errorf("input %q needs supplied: the path of the file its supplier writes, or forge: github, for lookout to read the replies owed on github.com itself", in.Name)
+			}
 			return nil, fmt.Errorf("input %q needs supplied: the path of the file its supplier writes", in.Name)
 		}
 		if in.MaxAge == "" {
@@ -850,6 +880,33 @@ func gitHubInput(in inputFile, owners []Owner) (Input, error) {
 		return Input{}, fmt.Errorf("input %q: a github input needs a github.com owner in forge_owners, written without a host, such as forge_owners: [your-name]", in.Name)
 	}
 	return Input{Name: in.Name, Kind: KindGitHub, ExpectRecords: in.ExpectRecords}, nil
+}
+
+// forgeAwaitingInput checks an awaiting input lookout reads live from a forge,
+// which, like a github input, reads only the owners forge_owners lists on it.
+func forgeAwaitingInput(in inputFile, owners []Owner) (Input, error) {
+	live := "input %q reads its replies owed from " + in.Forge + " live"
+	switch {
+	case in.Forge != ForgeGitHub:
+		return Input{}, fmt.Errorf("input %q forge %q is not one lookout reads: use github, or have a supplier write the replies owed to a file and give its path as supplied", in.Name, in.Forge)
+	case in.Supplied != "":
+		return Input{}, fmt.Errorf("input %q takes forge or supplied, not both: keep forge for lookout to read github.com itself, or supplied for a file a supplier writes", in.Name)
+	case in.MaxAge != "":
+		return Input{}, fmt.Errorf(live+", so it is never stale: remove max_age", in.Name)
+	case len(in.Repos) > 0:
+		return Input{}, fmt.Errorf("input %q is kind awaiting, so repos applies only to kind git: remove it", in.Name)
+	case len(in.IgnoreBranches) > 0:
+		return Input{}, fmt.Errorf("input %q is kind awaiting, so ignore_branches applies only to kinds git and claude_code: remove it", in.Name)
+	case len(in.ConfigDirs) > 0:
+		return Input{}, fmt.Errorf("input %q is kind awaiting, so config_dirs applies only to kind claude_code: remove it", in.Name)
+	case in.ReposMayBeEmpty != nil:
+		return Input{}, fmt.Errorf("input %q is kind awaiting, so repos_may_be_empty applies only to kind git: remove it", in.Name)
+	case len(owners) == 0:
+		return Input{}, fmt.Errorf("forge_owners is required once an input reads replies owed from github: list the owners whose pull requests and issues this setting admits, such as forge_owners: [your-name]")
+	case !slices.ContainsFunc(owners, func(o Owner) bool { return o.Host == defaultForgeHost }):
+		return Input{}, fmt.Errorf("input %q reads replies owed from github, so it needs a github.com owner in forge_owners, written without a host, such as forge_owners: [your-name]", in.Name)
+	}
+	return Input{Name: in.Name, Kind: KindAwaiting, Forge: in.Forge}, nil
 }
 
 // claudeCodeInput checks a claude_code input's keys. A relative config_dirs

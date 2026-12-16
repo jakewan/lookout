@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/jakewan/lookout/internal/awaiting"
@@ -126,12 +127,22 @@ func readInputs(ctx context.Context, env environment, cfg *config.Config, now ti
 	sessions := claudecode.NewReader(env.getenv)
 	readings := make(map[string]readout.Reading, len(cfg.Inputs))
 	keys := cfg.Keys()
+	// A reply owed read from github.com names its thread as an item of the
+	// setting's github input, where it has exactly one to name it in.
+	subject := ""
+	if hubs := slices.DeleteFunc(slices.Clone(cfg.Inputs), func(in config.Input) bool { return in.Kind != config.KindGitHub }); len(hubs) == 1 {
+		subject = hubs[0].Name
+	}
 	for _, in := range cfg.Inputs {
 		scope := readout.Scope{Owners: cfg.ForgeOwners, Since: now.Add(-cfg.DiscoveryWindow), Members: cfg.MemberIDs(in.Name), Keys: keys}
 		switch in.Kind {
 		case config.KindSupplied:
 			readings[in.Name] = files.Read(ctx, in, now)
 		case config.KindAwaiting:
+			if in.Forge == config.ForgeGitHub {
+				readings[in.Name] = hub.ReadAwaiting(ctx, in, scope, subject, now)
+				continue
+			}
 			readings[in.Name] = asks.Read(ctx, in, now)
 		case config.KindGit:
 			readings[in.Name] = repos.Read(ctx, in, scope, now)

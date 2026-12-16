@@ -70,7 +70,93 @@ type ghNode struct {
 	// organization's access policy does: GitHub sends no parent and an error
 	// whose path ends at it.
 	parentForbidden bool
+	// reviewRequested and mentioned make the searches for replies owed find
+	// it, as GitHub's search index does, whatever its detail says.
+	reviewRequested bool
+	mentioned       bool
+	// author is its author's login; empty is alice for one she authored and
+	// bob otherwise.
+	author string
+	// requested is who GitHub lists as asked to review it: a login, or
+	// team:<slug> for a team.
+	requested []string
+	reviews   []ghReview
+	threads   []ghThread
+	comments  []ghComment
+	events    []ghEvent
+	// hiddenThreads is how many older review threads it has beyond threads,
+	// counted in totalCount but never sent, as a bounded connection does.
+	hiddenThreads int
+	// hiddenReviewers is how many reviewers' latest opinions it has beyond
+	// what reviews give it, counted in totalCount but never sent.
+	hiddenReviewers int
+	// hiddenEvents is how many older timeline events of the kinds asked for
+	// it has beyond events, counted in totalCount but never sent.
+	hiddenEvents int
+	// nullRequests sends its review requests as null with no error, as a
+	// nullable connection GitHub could not fill may be sent.
+	nullRequests bool
+	// closedSince makes a search find it open and its detail read it closed,
+	// as when it closes between the two queries.
+	closedSince bool
+	// threadsError makes GitHub fail its review threads alone: the field is
+	// null and an error names its path, while the rest of the node is sent.
+	threadsError bool
+	// threadError makes GitHub fail its first review thread alone, sending
+	// that thread as null inside an otherwise whole list.
+	threadError bool
+	// requestError makes GitHub fail its first review request alone, sending
+	// it as null inside an otherwise whole list.
+	requestError bool
+	// opinionError makes GitHub fail its first reviewer's latest opinionated
+	// review alone, sending it as null inside an otherwise whole list.
+	opinionError bool
+	// authorError makes GitHub fail the author of its opening alone.
+	authorError bool
+	// hiddenComments is how many comments precede those GitHub sends.
+	hiddenComments int
+	// detailRefused makes GitHub refuse it to a query by global id, as an
+	// organization's access policy can: a null node and an error at its path.
+	detailRefused bool
 }
+
+// ghComment is one comment, by login, or by a bot where bot is set.
+type ghComment struct {
+	login string
+	bot   bool
+	at    time.Duration
+	// edited is how long ago it was last edited, or zero for never.
+	edited time.Duration
+}
+
+// ghReview is one submitted review, in GitHub's states: APPROVED,
+// CHANGES_REQUESTED, COMMENTED or DISMISSED.
+type ghReview struct {
+	login string
+	bot   bool
+	state string
+	at    time.Duration
+}
+
+// ghThread is one review thread on a pull request's code.
+type ghThread struct {
+	resolved bool
+	comments []ghComment
+	// hidden is how many older comments it has beyond comments, counted in
+	// totalCount but never sent.
+	hidden int
+}
+
+// ghEvent is one timeline event: kind review_requested, asking login, or
+// team:<slug>, for a review, or mentioned, naming login in a comment.
+type ghEvent struct {
+	kind  string
+	login string
+	at    time.Duration
+}
+
+// viewer is the login the fake's token belongs to.
+const viewer = "alice"
 
 // parentError is the error GitHub sends beside a parent the token may not
 // read, at path.
@@ -185,6 +271,14 @@ func (g *githubFake) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if q, ok := req.variables["q"].(string); ok {
 		g.search(w, req.query, q, req.variables["after"])
+		return
+	}
+	if ids, ok := req.variables["ids"].([]any); ok {
+		g.detail(w, ids)
+		return
+	}
+	if strings.Contains(req.query, "viewer {") {
+		writeJSON(g.t, w, map[string]any{"data": map[string]any{"viewer": map[string]any{"login": viewer}, "rateLimit": rateLimit()}})
 		return
 	}
 	g.members(w, req.query, req.variables)
@@ -323,6 +417,14 @@ func (g *githubFake) matches(n ghNode, q string) bool {
 			if value != "@me" || !n.assigned {
 				return false
 			}
+		case "user-review-requested":
+			if value != "@me" || !n.reviewRequested {
+				return false
+			}
+		case "mentions":
+			if value != "@me" || !n.mentioned {
+				return false
+			}
 		case "user":
 			owner, _, _ := strings.Cut(n.repo, "/")
 			if !strings.EqualFold(owner, value) {
@@ -437,6 +539,7 @@ func (n ghNode) json() map[string]any {
 			"defaultBranchRef": map[string]any{"name": "main"},
 		},
 	}
+	doc["id"] = n.id()
 	if !n.pr {
 		doc["parent"] = nil
 		if n.parentRepo != "" {
@@ -448,14 +551,11 @@ func (n ghNode) json() map[string]any {
 		}
 	}
 	if n.pr {
-		id, base := n.nodeID, n.base
-		if id == "" {
-			id = fmt.Sprintf("PR_%s_%d", n.repo, n.number)
-		}
+		base := n.base
 		if base == "" {
 			base = "main"
 		}
-		doc["id"], doc["baseRefName"] = id, base
+		doc["baseRefName"] = base
 		doc["isDraft"] = n.draft
 		doc["authorAssociation"] = cmp.Or(n.association, "OWNER")
 		doc["headRefName"] = n.branch
@@ -472,6 +572,156 @@ func (n ghNode) json() map[string]any {
 		}
 	}
 	return doc
+}
+
+// id is the node's global id: nodeID where set, else one derived from its
+// repository and number.
+func (n ghNode) id() string {
+	switch {
+	case n.nodeID != "":
+		return n.nodeID
+	case n.pr:
+		return fmt.Sprintf("PR_%s_%d", n.repo, n.number)
+	}
+	return fmt.Sprintf("I_%s_%d", n.repo, n.number)
+}
+
+// detail answers a query for nodes by global id with what tells a reply owed
+// from one answered, in the shape github.com sends it: an id it does not hold
+// is null, with an error naming its index.
+func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
+	actor := func(login string, bot bool) map[string]any {
+		if bot {
+			return map[string]any{"__typename": "Bot", "login": login}
+		}
+		return map[string]any{"__typename": "User", "login": login}
+	}
+	comments := func(cs []ghComment, hidden int) map[string]any {
+		nodes := make([]any, 0, len(cs))
+		for _, c := range cs {
+			doc := map[string]any{"author": actor(c.login, c.bot), "createdAt": stamp(c.at), "lastEditedAt": nil}
+			if c.edited != 0 {
+				doc["lastEditedAt"] = stamp(c.edited)
+			}
+			nodes = append(nodes, doc)
+		}
+		return map[string]any{"totalCount": len(nodes) + hidden, "nodes": nodes}
+	}
+	reviewer := func(who string) map[string]any {
+		if slug, ok := strings.CutPrefix(who, "team:"); ok {
+			return map[string]any{"__typename": "Team", "slug": slug}
+		}
+		return map[string]any{"__typename": "User", "login": who}
+	}
+	nodes := make([]any, 0, len(ids))
+	var errs []any
+	for i, id := range ids {
+		at := slices.IndexFunc(g.nodes, func(n ghNode) bool { return n.id() == id })
+		if at < 0 {
+			nodes = append(nodes, nil)
+			errs = append(errs, map[string]any{"type": "NOT_FOUND", "path": []any{"nodes", i}, "message": fmt.Sprintf("Could not resolve to a node with the global id of '%v'", id)})
+			continue
+		}
+		n := g.nodes[at]
+		if n.detailRefused {
+			nodes = append(nodes, nil)
+			errs = append(errs, map[string]any{"type": "FORBIDDEN", "path": []any{"nodes", i}, "message": "Resource protected by organization SAML enforcement."})
+			continue
+		}
+		doc := n.json()
+		if n.closedSince {
+			doc["state"] = "CLOSED"
+		}
+		author := n.author
+		if author == "" {
+			author = "bob"
+			if n.authored {
+				author = viewer
+			}
+		}
+		doc["author"] = actor(author, false)
+		if n.authorError {
+			doc["author"] = nil
+			errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "author"}, "message": "Something went wrong while executing your query."})
+		}
+		doc["comments"] = comments(n.comments, n.hiddenComments)
+		events := make([]any, 0, len(n.events))
+		for _, e := range n.events {
+			switch e.kind {
+			case "review_requested":
+				events = append(events, map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)})
+			case "mentioned":
+				events = append(events, map[string]any{"__typename": "MentionedEvent", "createdAt": stamp(e.at), "actor": actor(e.login, false)})
+			default:
+				g.t.Errorf("event kind %q", e.kind)
+			}
+		}
+		doc["timelineItems"] = map[string]any{"totalCount": len(events) + n.hiddenEvents, "nodes": events}
+		if n.pr {
+			requests := make([]any, 0, len(n.requested))
+			for _, who := range n.requested {
+				requests = append(requests, map[string]any{"requestedReviewer": reviewer(who)})
+			}
+			doc["reviewRequests"] = map[string]any{"totalCount": len(requests), "nodes": requests}
+			if n.nullRequests {
+				doc["reviewRequests"] = nil
+			}
+			if n.requestError && len(requests) > 0 {
+				requests[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewRequests", "nodes", 0}, "message": "Something went wrong while executing your query."})
+			}
+			reviews := make([]any, 0, len(n.reviews))
+			for _, r := range n.reviews {
+				reviews = append(reviews, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
+			}
+			doc["reviews"] = map[string]any{"nodes": reviews}
+			// GitHub's latest opinionated review per reviewer leaves out a
+			// COMMENTED one, which every reply in a review thread is.
+			latest := map[string]ghReview{}
+			var order []string
+			for _, r := range n.reviews {
+				if r.state == "COMMENTED" {
+					continue
+				}
+				prev, seen := latest[r.login]
+				if !seen {
+					order = append(order, r.login)
+				}
+				if !seen || r.at < prev.at {
+					latest[r.login] = r
+				}
+			}
+			opinionated := make([]any, 0, len(order))
+			for _, who := range order {
+				r := latest[who]
+				opinionated = append(opinionated, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
+			}
+			doc["latestOpinionatedReviews"] = map[string]any{"totalCount": len(opinionated) + n.hiddenReviewers, "nodes": opinionated}
+			if n.opinionError && len(opinionated) > 0 {
+				opinionated[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "latestOpinionatedReviews", "nodes", 0}, "message": "Something went wrong while executing your query."})
+			}
+			threads := make([]any, 0, len(n.threads))
+			for _, th := range n.threads {
+				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments, th.hidden)})
+			}
+			doc["reviewThreads"] = map[string]any{"totalCount": len(threads) + n.hiddenThreads, "nodes": threads}
+			if n.threadError && len(threads) > 0 {
+				threads[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewThreads", "nodes", 0}, "message": "Something went wrong while executing your query."})
+			}
+			if n.threadsError {
+				doc["reviewThreads"] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewThreads"}, "message": "Something went wrong while executing your query."})
+			}
+		}
+		nodes = append(nodes, doc)
+	}
+	doc := map[string]any{"data": map[string]any{"nodes": nodes, "rateLimit": rateLimit()}}
+	if errs != nil {
+		doc["errors"] = errs
+	}
+	writeJSON(g.t, w, doc)
 }
 
 func rateLimit() map[string]any {
