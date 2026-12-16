@@ -142,8 +142,11 @@ func TestReadClearsAnsweredGitHubAsks(t *testing.T) {
 			reviews: []ghReview{{login: "carl", state: "CHANGES_REQUESTED", at: 4 * time.Hour}},
 			events:  []ghEvent{{kind: "review_requested", login: "carl", at: 2 * time.Hour}},
 		})},
-		{"changes requested, then a later review", authored(ghNode{
-			reviews: []ghReview{{login: "carl", state: "CHANGES_REQUESTED", at: 4 * time.Hour}, {login: "carl", state: "COMMENTED", at: 2 * time.Hour}},
+		{"changes requested, then approved", authored(ghNode{
+			reviews: []ghReview{{login: "carl", state: "CHANGES_REQUESTED", at: 4 * time.Hour}, {login: "carl", state: "APPROVED", at: 2 * time.Hour}},
+		})},
+		{"changes requested, then dismissed", authored(ghNode{
+			reviews: []ghReview{{login: "carl", state: "DISMISSED", at: 4 * time.Hour}},
 		})},
 		{"changes requested by a bot", authored(ghNode{
 			reviews: []ghReview{{login: "lint-bot", bot: true, state: "CHANGES_REQUESTED", at: 4 * time.Hour}},
@@ -189,6 +192,36 @@ func TestReadClearsAnsweredGitHubAsks(t *testing.T) {
 				t.Errorf("health = %+v, want ok", h)
 			}
 		})
+	}
+}
+
+// TestReadKeepsChangesRequestedThroughAReviewersComments pins that changes a
+// reviewer asked for wait until they approve, ask again, are dismissed or are
+// asked to review again, as GitHub's own review decision does: a reply in a
+// review thread is a COMMENTED review, and leaves the changes asked.
+func TestReadKeepsChangesRequestedThroughAReviewersComments(t *testing.T) {
+	f := newFixture(t)
+	f.write("personal.yml", asksOnly)
+	f.withGitHub(ghNode{
+		pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true,
+		reviews: []ghReview{
+			{login: "carl", state: "CHANGES_REQUESTED", at: 4 * time.Hour},
+			{login: "carl", state: "COMMENTED", at: 2 * time.Hour},
+			{login: "dana", state: "COMMENTED", at: 3 * time.Hour},
+		},
+	})
+
+	doc := f.read()
+
+	got := awaitingIDs(doc)
+	if !slices.Equal(got, []string{"asks:alice/lib#9:changes_requested"}) {
+		t.Fatalf("awaiting = %v, want the changes carl asked for", got)
+	}
+	if e := (*doc.Awaiting)[0]; e.AskedAt != stamp(4*time.Hour) || e.AnsweredAt != nil {
+		t.Errorf("asked_at %s, answered_at %v, want %s and null", e.AskedAt, e.AnsweredAt, stamp(4*time.Hour))
+	}
+	if h := doc.health(t, "asks"); h.Status != "ok" {
+		t.Errorf("health = %+v, want ok", h)
 	}
 }
 
@@ -302,6 +335,48 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			},
 			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#7",
 			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// A thread GitHub refuses by id was found by a search, so its ask
+			// is kept, and the input says which thread it could not read.
+			name: "a thread whose detail GitHub refuses",
+			setup: func(g *githubFake) {
+				g.nodes[0].detailRefused = true
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/app#7",
+			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// The changes asked and replies owed on the user's own pull
+			// request are read only from its detail.
+			name: "an own pull request whose detail GitHub refuses",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, detailRefused: true,
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
+		},
+		{
+			name: "more review threads than lookout reads",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true,
+					threads:       []ghThread{{comments: []ghComment{{login: "carl", at: 3 * time.Hour}, {login: viewer, at: time.Hour}}}},
+					hiddenThreads: 1,
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/lib#9",
+		},
+		{
+			name: "more reviewers than lookout reads",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true,
+					hiddenReviewers: 1,
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/lib#9",
 		},
 		{
 			name: "asked ahead of the clock",

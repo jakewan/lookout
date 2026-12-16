@@ -22,11 +22,16 @@ const (
 	kindReplied          = "replied"
 )
 
-// The bounds of one detail query. Each connection is read from its latest
-// end, so a bound cuts off only what is oldest; an ask older than its bound is
-// not found, and is reported as truncated rather than dropped.
+// The bounds of one detail query. Every connection but the two lists read
+// from their start, reviewRequests and latestOpinionatedReviews, is read from
+// its latest end, so a bound cuts off only what is oldest. Where what a bound
+// cuts off could hide an ask, the input is degraded as truncated, naming the
+// thread: an event beyond eventsBound, a review thread beyond threadsBound, or
+// a list longer than it reads. Comments and reviews beyond theirs can hide
+// only an answer, so an ask shows waiting rather than going missing.
 const (
 	requestsBound       = 100
+	reviewersBound      = 100
 	reviewsBound        = 50
 	threadsBound        = 50
 	threadCommentsBound = 20
@@ -38,14 +43,20 @@ const (
 	// stays under maxResponse.
 	detailChunk = 25
 	// recordBytes bounds one record a detail query returns, as JSON: an
-	// author's type and login, a time, and a review's state or a team's slug.
+	// author's type and login, a time, and a review's state.
 	recordBytes = 256
 )
 
 // mentionLag is how long before GitHub's event naming the user a comment can
-// have been written and still be the one that named them. GitHub stamps the
-// event a moment after the comment; a mention added by editing a comment is
-// stamped when the edit was made, so no comment lies close enough to it.
+// have been written and still be the one that named them. On public threads
+// GitHub stamped the event a second or two after the comment; were the lag
+// longer, a mention would be dated by its event and its asker left unknown,
+// so a bot's mention would count as an ask. A mention added by editing a
+// comment is stamped when the edit was made, so no comment lies close enough
+// to it. On public pull requests GitHub recorded no event for a mention in a
+// review or a review comment, and its mentions search did not find a pull
+// request mentioning someone only there, so such a mention goes unread; were
+// GitHub to record one, it would be read and dated as a comment's is.
 const mentionLag = time.Minute
 
 // threadFields selects, for a pull request or an issue alike, what keeps an
@@ -64,7 +75,8 @@ __typename
 ... on PullRequest { id number title url createdAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
 reviewRequests(first: ` + strconv.Itoa(requestsBound) + `) { totalCount nodes { requestedReviewer { __typename ... on User { login } } } }
 reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename login } state submittedAt } }
-reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { nodes { author { __typename login } createdAt } } } }
+latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
+reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { nodes { author { __typename login } createdAt } } } }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { nodes { author { __typename login } createdAt } }
 timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
 }
@@ -87,8 +99,9 @@ type thread struct {
 	UpdatedAt  string     `json:"updatedAt"`
 	Repository repository `json:"repository"`
 	Author     *actor     `json:"author"`
-	// ReviewRequests lists who is asked to review now; GitHub removes a
-	// reviewer once they review.
+	// ReviewRequests lists who is asked to review now. GitHub's documentation
+	// of requested reviewers says one who submits a review is no longer
+	// requested; were it otherwise, a review given would keep waiting.
 	ReviewRequests *struct {
 		TotalCount int `json:"totalCount"`
 		Nodes      []struct {
@@ -96,14 +109,19 @@ type thread struct {
 		} `json:"nodes"`
 	} `json:"reviewRequests"`
 	Reviews *struct {
-		Nodes []struct {
-			Author      *actor `json:"author"`
-			State       string `json:"state"`
-			SubmittedAt string `json:"submittedAt"`
-		} `json:"nodes"`
+		Nodes []review `json:"nodes"`
 	} `json:"reviews"`
+	// LatestOpinionatedReviews is each reviewer's latest review that approved,
+	// asked for changes or was dismissed. It leaves out a COMMENTED review,
+	// which every reply in a review thread is, as GitHub's own review decision
+	// does.
+	LatestOpinionatedReviews *struct {
+		TotalCount int      `json:"totalCount"`
+		Nodes      []review `json:"nodes"`
+	} `json:"latestOpinionatedReviews"`
 	ReviewThreads *struct {
-		Nodes []struct {
+		TotalCount int `json:"totalCount"`
+		Nodes      []struct {
 			IsResolved bool `json:"isResolved"`
 			Comments   struct {
 				Nodes []comment `json:"nodes"`
@@ -128,6 +146,12 @@ type thread struct {
 type actor struct {
 	Typename string `json:"__typename"`
 	Login    string `json:"login"`
+}
+
+type review struct {
+	Author      *actor `json:"author"`
+	State       string `json:"state"`
+	SubmittedAt string `json:"submittedAt"`
 }
 
 type comment struct {
@@ -165,7 +189,10 @@ func parseTime(s string) time.Time {
 // ReadAwaiting reports the replies owed in's user on github.com, within the
 // owner fence: reviews requested of them directly, threads mentioning them, and
 // changes requested or a reviewer's last word on their own open pull requests.
-// It reports facts; whether each still waits is decided in internal/readout.
+// It reports when each standing ask was made and last answered, and leaves
+// whether it still waits to internal/readout; a thread asking nothing of the
+// user, such as a review request withdrawn or changes since approved, is left
+// out.
 // subject is the github input whose items each entry's thread is named in, or
 // empty where the setting has none or more than one.
 func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.Scope, subject string, now time.Time) readout.Reading {
@@ -259,11 +286,17 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 	}
 	slices.Sort(ids)
 	detailed := map[string]thread{}
+	// refused is each thread GitHub answered by id with an error or nothing,
+	// as an organization's access policy can, while the rest of its chunk read.
+	refused := map[string]bool{}
 	for chunk := range slices.Chunk(ids, detailChunk) {
 		if stopped {
 			break
 		}
-		threads, df := r.details(ctx, token, chunk)
+		threads, unsent, df := r.details(ctx, token, chunk)
+		for _, id := range unsent {
+			refused[id] = true
+		}
 		if df != nil {
 			failures = append(failures, *df)
 			stopped = df.stops()
@@ -337,7 +370,12 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 		a := asked[id]
 		t, ok := detailed[id]
 		if !ok {
-			// The failure that kept its detail unread is already reported.
+			// A chunk's failure is reported already; a thread refused alone is
+			// named, since its own pull request's asks are read only from it.
+			if refused[id] {
+				out.Health.Lower(health.Degraded, health.GitHubFailed)
+				detail(a.thread.itemID() + ": github.com sent no detail of it, so lookout could not read what it asks of you")
+			}
 			for _, kind := range a.kinds {
 				keep(a.thread, kind, "")
 			}
@@ -354,7 +392,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 				switch {
 				case !listed:
 				case !located:
-					keep(t, kind, "github.com lists a review asked of you that lookout could not find among its latest "+strconv.Itoa(eventsBound)+" events")
+					keep(t, kind, "github.com lists a review asked of you that lookout could not find in what it reads of the thread")
 				default:
 					add(t, kind, at, nil)
 				}
@@ -369,6 +407,14 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 			}
 		}
 		if a.own && t.Typename == "PullRequest" {
+			if c := t.ReviewThreads; c != nil && c.TotalCount > len(c.Nodes) {
+				out.Health.Lower(health.Degraded, health.Truncated)
+				detail(t.itemID() + ": more review threads than the latest " + strconv.Itoa(threadsBound) + " lookout reads")
+			}
+			if c := t.LatestOpinionatedReviews; c != nil && c.TotalCount > len(c.Nodes) {
+				out.Health.Lower(health.Degraded, health.Truncated)
+				detail(t.itemID() + ": more reviewers than the " + strconv.Itoa(reviewersBound) + " lookout reads")
+			}
 			if at, answered, ok := changesRequested(t, login); ok {
 				add(t, kindChangesRequested, at, answered)
 			}
@@ -416,36 +462,38 @@ func (r *Reader) viewer(ctx context.Context, token string) (string, *failure) {
 	return data.Viewer.Login, nil
 }
 
-// details reads each thread in ids by global id. A thread GitHub ties an
-// error to is left out, so the caller keeps what the search said of it; one
-// GitHub cannot find has closed or gone since the search.
-func (r *Reader) details(ctx context.Context, token string, ids []string) (map[string]thread, *failure) {
+// details reads each thread in ids by global id. unsent is each id GitHub
+// answered with an error or with nothing, which the caller reports and keeps
+// what the search said of; one deleted, or hidden from the token, since the
+// search is answered so.
+func (r *Reader) details(ctx context.Context, token string, ids []string) (read map[string]thread, unsent []string, f *failure) {
 	var data struct {
 		Nodes []*thread `json:"nodes"`
 	}
 	errs, f := r.query(ctx, token, detailQuery, map[string]any{"ids": ids}, &data)
 	if f != nil {
-		return nil, f
+		return nil, nil, f
 	}
 	refused := map[int]bool{}
 	for _, e := range errs {
 		i, ok := nodeIndex(e)
 		if !ok {
-			return nil, e.failure()
+			return nil, nil, e.failure()
 		}
 		refused[i] = true
 	}
 	if len(data.Nodes) != len(ids) {
-		return nil, unreadable()
+		return nil, nil, unreadable()
 	}
-	out := make(map[string]thread, len(ids))
+	read = make(map[string]thread, len(ids))
 	for i, t := range data.Nodes {
 		if t == nil || refused[i] {
+			unsent = append(unsent, ids[i])
 			continue
 		}
-		out[ids[i]] = *t
+		read[ids[i]] = *t
 	}
-	return out, nil
+	return read, unsent, nil
 }
 
 // nodeIndex is the index of the node an error names in a nodes(ids:) answer,
@@ -521,17 +569,17 @@ func mention(t thread, login string) (at time.Time, answered *time.Time, mention
 }
 
 // changesRequested reports the changes asked on the user's pull request by
-// each reviewer whose latest review asked for them. A reviewer is answered
+// each reviewer whose latest opinionated review asked for them. A reviewer is answered
 // once their review is requested again since: at is the latest unanswered ask,
 // and answered the latest request again before it, or, where every reviewer
 // is answered, the latest request again.
 func changesRequested(t thread, login string) (at time.Time, answered *time.Time, ok bool) {
-	if t.Reviews == nil {
+	if t.LatestOpinionatedReviews == nil {
 		return time.Time{}, nil, false
 	}
 	latest := map[string]word{}
 	state := map[string]string{}
-	for _, r := range t.Reviews.Nodes {
+	for _, r := range t.LatestOpinionatedReviews.Nodes {
 		submitted := parseTime(r.SubmittedAt)
 		// A deleted reviewer cannot be asked again, so their review is left
 		// out rather than kept waiting forever.

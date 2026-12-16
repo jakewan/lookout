@@ -13,7 +13,7 @@ func TestDetailChunkStaysWithinTheResponseBound(t *testing.T) {
 	if detailChunk > maxIDs {
 		t.Errorf("detailChunk = %d, more than the %d ids nodes(ids:) takes", detailChunk, maxIDs)
 	}
-	perThread := requestsBound + reviewsBound + threadsBound*(1+threadCommentsBound) + commentsBound + eventsBound
+	perThread := requestsBound + reviewsBound + reviewersBound + threadsBound*(1+threadCommentsBound) + commentsBound + eventsBound
 	// A thread's own fields, its id, title, url and repository, are given room
 	// apart from its records.
 	const threadBytes = 4096

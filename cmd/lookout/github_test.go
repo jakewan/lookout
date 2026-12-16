@@ -84,6 +84,15 @@ type ghNode struct {
 	threads   []ghThread
 	comments  []ghComment
 	events    []ghEvent
+	// hiddenThreads is how many older review threads it has beyond threads,
+	// counted in totalCount but never sent, as a bounded connection does.
+	hiddenThreads int
+	// hiddenReviewers is how many reviewers' latest opinions it has beyond
+	// what reviews give it, counted in totalCount but never sent.
+	hiddenReviewers int
+	// detailRefused makes GitHub refuse it to a query by global id, as an
+	// organization's access policy can: a null node and an error at its path.
+	detailRefused bool
 }
 
 // ghComment is one comment, by login, or by a bot where bot is set.
@@ -580,6 +589,11 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			continue
 		}
 		n := g.nodes[at]
+		if n.detailRefused {
+			nodes = append(nodes, nil)
+			errs = append(errs, map[string]any{"type": "FORBIDDEN", "path": []any{"nodes", i}, "message": "Resource protected by organization SAML enforcement."})
+			continue
+		}
 		doc := n.json()
 		author := n.author
 		if author == "" {
@@ -613,11 +627,33 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				reviews = append(reviews, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
 			}
 			doc["reviews"] = map[string]any{"nodes": reviews}
+			// GitHub's latest opinionated review per reviewer leaves out a
+			// COMMENTED one, which every reply in a review thread is.
+			latest := map[string]ghReview{}
+			var order []string
+			for _, r := range n.reviews {
+				if r.state == "COMMENTED" {
+					continue
+				}
+				prev, seen := latest[r.login]
+				if !seen {
+					order = append(order, r.login)
+				}
+				if !seen || r.at < prev.at {
+					latest[r.login] = r
+				}
+			}
+			opinionated := make([]any, 0, len(order))
+			for _, who := range order {
+				r := latest[who]
+				opinionated = append(opinionated, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
+			}
+			doc["latestOpinionatedReviews"] = map[string]any{"totalCount": len(opinionated) + n.hiddenReviewers, "nodes": opinionated}
 			threads := make([]any, 0, len(n.threads))
 			for _, th := range n.threads {
 				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments)})
 			}
-			doc["reviewThreads"] = map[string]any{"nodes": threads}
+			doc["reviewThreads"] = map[string]any{"totalCount": len(threads) + n.hiddenThreads, "nodes": threads}
 		}
 		nodes = append(nodes, doc)
 	}
