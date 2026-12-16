@@ -448,6 +448,34 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
 		},
 		{
+			// One review thread failing leaves the others to be read: a reply
+			// owed in one still read stands.
+			name: "one review thread failing beside another owed a reply",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, threadError: true,
+					threads: []ghThread{
+						{comments: []ghComment{{login: "carl", at: 3 * time.Hour}}},
+						{comments: []ghComment{{login: "dana", at: 2 * time.Hour}}},
+					},
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
+			waiting: []string{"alice/lib#9:replied"}, asked: stamp(2 * time.Hour),
+		},
+		{
+			// One reviewer's review failing leaves the others' to be read.
+			name: "one review failing beside changes another reviewer asked for",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, opinionError: true,
+					reviews: []ghReview{{login: "carl", state: "APPROVED", at: 5 * time.Hour}, {login: "dana", state: "CHANGES_REQUESTED", at: 4 * time.Hour}},
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
+			waiting: []string{"alice/lib#9:changes_requested"}, asked: stamp(4 * time.Hour),
+		},
+		{
 			// GitHub fails one field of a node and sends the rest: what the
 			// rest tells is read, and what the failed field tells is reported
 			// unread.

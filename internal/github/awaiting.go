@@ -539,17 +539,22 @@ func (r *Reader) details(ctx context.Context, token string, ids []string) (read 
 	if len(data.Nodes) != len(ids) {
 		return nil, nil, nil, unreadable()
 	}
-	spoiled := map[int][]string{}
+	spoiled := map[int][]failedAt{}
 	for _, e := range errs {
 		i, ok := nodeIndex(e)
 		if !ok || i < 0 || i >= len(ids) {
 			return nil, nil, nil, e.failure()
 		}
-		field := ""
+		at := failedAt{element: -1}
 		if len(e.Path) > 2 {
-			field, _ = e.Path[2].(string)
+			at.field, _ = e.Path[2].(string)
 		}
-		spoiled[i] = append(spoiled[i], field)
+		if len(e.Path) > 4 && e.Path[3] == "nodes" {
+			if k, isIndex := e.Path[4].(float64); isIndex {
+				at.element = int(k)
+			}
+		}
+		spoiled[i] = append(spoiled[i], at)
 	}
 	read = make(map[string]thread, len(ids))
 	for i, t := range data.Nodes {
@@ -557,36 +562,83 @@ func (r *Reader) details(ctx context.Context, token string, ids []string) (read 
 			unsent = append(unsent, ids[i])
 			continue
 		}
-		if fields, ok := spoiled[i]; ok {
+		if failed, ok := spoiled[i]; ok {
 			partial = append(partial, ids[i])
-			for _, field := range fields {
-				t.unread(field)
-			}
+			t.unread(failed)
 		}
 		read[ids[i]] = *t
 	}
 	return read, unsent, partial, nil
 }
 
-// unread drops the connection an error fell inside, so every rule reads it as
-// unsent rather than as a list missing what GitHub failed to send: a failed
-// element arrives as an empty slot, which would read as a reviewer who is not
-// the user or a review thread with nothing in it.
-func (t *thread) unread(field string) {
-	switch field {
-	case "reviewRequests":
-		t.ReviewRequests = nil
-	case "reviews":
-		t.Reviews = nil
-	case "latestOpinionatedReviews":
-		t.LatestOpinionatedReviews = nil
-	case "reviewThreads":
-		t.ReviewThreads = nil
-	case "comments":
-		t.Comments = nil
-	case "timelineItems":
-		t.TimelineItems = nil
+// failedAt is where an error fell inside a node: the field, and the element
+// of its list where the path names one, or -1.
+type failedAt struct {
+	field   string
+	element int
+}
+
+// unread sets aside what GitHub failed to send, so no rule reads it as sent: a
+// failed element arrives as an empty slot, which would read as a reviewer who
+// is not the user or a review thread with nothing in it. In a list whose
+// elements each stand alone, a review thread or a review, only the failed
+// element is set aside, and the rest still tell what they ask. A list that
+// stands behind an ask the search found, review requests, comments or events,
+// is unread whole wherever it fails, since any element of it may hold that
+// ask or its answer.
+func (t *thread) unread(failed []failedAt) {
+	drop := map[string]map[int]bool{}
+	for _, f := range failed {
+		switch f.field {
+		case "reviewRequests":
+			t.ReviewRequests = nil
+		case "comments":
+			t.Comments = nil
+		case "timelineItems":
+			t.TimelineItems = nil
+		case "reviewThreads", "latestOpinionatedReviews", "reviews":
+			if f.element < 0 {
+				switch f.field {
+				case "reviewThreads":
+					t.ReviewThreads = nil
+				case "latestOpinionatedReviews":
+					t.LatestOpinionatedReviews = nil
+				case "reviews":
+					t.Reviews = nil
+				}
+				continue
+			}
+			if drop[f.field] == nil {
+				drop[f.field] = map[int]bool{}
+			}
+			drop[f.field][f.element] = true
+		}
 	}
+	// A dropped element leaves the count too, so a list cut by the bound
+	// still reads as cut and one that was whole does not.
+	if c := t.ReviewThreads; c != nil && drop["reviewThreads"] != nil {
+		c.Nodes, c.TotalCount = without(c.Nodes, drop["reviewThreads"], c.TotalCount)
+	}
+	if c := t.LatestOpinionatedReviews; c != nil && drop["latestOpinionatedReviews"] != nil {
+		c.Nodes, c.TotalCount = without(c.Nodes, drop["latestOpinionatedReviews"], c.TotalCount)
+	}
+	if c := t.Reviews; c != nil && drop["reviews"] != nil {
+		c.Nodes, _ = without(c.Nodes, drop["reviews"], 0)
+	}
+}
+
+// without is nodes less the elements at the indexes in drop, and total less
+// as many.
+func without[T any](nodes []T, drop map[int]bool, total int) ([]T, int) {
+	kept := make([]T, 0, len(nodes))
+	for k, n := range nodes {
+		if drop[k] {
+			total--
+			continue
+		}
+		kept = append(kept, n)
+	}
+	return kept, total
 }
 
 // nodeIndex is the index of the node an error names in a nodes(ids:) answer,

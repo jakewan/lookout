@@ -108,6 +108,9 @@ type ghNode struct {
 	// requestError makes GitHub fail its first review request alone, sending
 	// it as null inside an otherwise whole list.
 	requestError bool
+	// opinionError makes GitHub fail its first reviewer's latest opinionated
+	// review alone, sending it as null inside an otherwise whole list.
+	opinionError bool
 	// authorError makes GitHub fail the author of its opening alone.
 	authorError bool
 	// hiddenComments is how many comments precede those GitHub sends.
@@ -694,6 +697,10 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				opinionated = append(opinionated, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
 			}
 			doc["latestOpinionatedReviews"] = map[string]any{"totalCount": len(opinionated) + n.hiddenReviewers, "nodes": opinionated}
+			if n.opinionError && len(opinionated) > 0 {
+				opinionated[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "latestOpinionatedReviews", "nodes", 0}, "message": "Something went wrong while executing your query."})
+			}
 			threads := make([]any, 0, len(n.threads))
 			for _, th := range n.threads {
 				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments, th.hidden)})
