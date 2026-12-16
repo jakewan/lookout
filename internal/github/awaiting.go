@@ -72,17 +72,17 @@ var threadSearch = searchQuery(threadFields, pageSize)
 var detailQuery = `query($ids: [ID!]!) {
 nodes(ids: $ids) {
 __typename
-... on PullRequest { id number title url createdAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
+... on PullRequest { id number title url state createdAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
 reviewRequests(first: ` + strconv.Itoa(requestsBound) + `) { totalCount nodes { requestedReviewer { __typename ... on User { login } } } }
 reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename login } state submittedAt } }
 latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
-reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { nodes { author { __typename login } createdAt } } } }
+reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { totalCount nodes { author { __typename login } createdAt } } } }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { nodes { author { __typename login } createdAt } }
-timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
+timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
 }
-... on Issue { id number title url createdAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
+... on Issue { id number title url state createdAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { nodes { author { __typename login } createdAt } }
-timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [MENTIONED_EVENT]) { nodes { __typename ... on MentionedEvent { createdAt actor { login } } } }
+timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [MENTIONED_EVENT]) { totalCount nodes { __typename ... on MentionedEvent { createdAt actor { login } } } }
 }
 }
 }`
@@ -90,11 +90,14 @@ timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [MENTIONED_EVE
 // thread is a pull request or issue as the searches and the detail query
 // return it; the connections are present only in a detail answer.
 type thread struct {
-	Typename   string     `json:"__typename"`
-	ID         string     `json:"id"`
-	Number     int        `json:"number"`
-	Title      string     `json:"title"`
-	URL        string     `json:"url"`
+	Typename string `json:"__typename"`
+	ID       string `json:"id"`
+	Number   int    `json:"number"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	// State is present only in a detail answer: the searches ask for open
+	// threads, and one may close before its detail is read.
+	State      string     `json:"state"`
 	CreatedAt  string     `json:"createdAt"`
 	UpdatedAt  string     `json:"updatedAt"`
 	Repository repository `json:"repository"`
@@ -124,15 +127,18 @@ type thread struct {
 		Nodes      []struct {
 			IsResolved bool `json:"isResolved"`
 			Comments   struct {
-				Nodes []comment `json:"nodes"`
+				TotalCount int       `json:"totalCount"`
+				Nodes      []comment `json:"nodes"`
 			} `json:"comments"`
 		} `json:"nodes"`
 	} `json:"reviewThreads"`
 	Comments *struct {
 		Nodes []comment `json:"nodes"`
 	} `json:"comments"`
+	// TimelineItems' totalCount counts only the event kinds asked for.
 	TimelineItems *struct {
-		Nodes []struct {
+		TotalCount int `json:"totalCount"`
+		Nodes      []struct {
 			Typename          string `json:"__typename"`
 			CreatedAt         string `json:"createdAt"`
 			Actor             *actor `json:"actor"`
@@ -160,6 +166,18 @@ type comment struct {
 }
 
 func (t thread) itemID() string { return itemID(t.Repository.NameWithOwner, t.Number) }
+
+// complete reports whether a detail answer carries every connection its
+// kind's asks are read from. GitHub may send a nullable one as null, which is
+// unread rather than empty: read as empty, a review request would look
+// withdrawn.
+func (t thread) complete() bool {
+	if t.Comments == nil || t.TimelineItems == nil {
+		return false
+	}
+	return t.Typename != "PullRequest" ||
+		(t.ReviewRequests != nil && t.Reviews != nil && t.LatestOpinionatedReviews != nil && t.ReviewThreads != nil)
+}
 
 // word is one thing someone wrote in a thread, and when.
 type word struct {
@@ -369,13 +387,17 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 	for _, id := range ids {
 		a := asked[id]
 		t, ok := detailed[id]
+		if ok && !t.complete() {
+			ok, refused[id] = false, true
+		}
 		if !ok {
-			// A chunk's failure is reported already; a thread refused alone is
-			// named, since its own pull request's asks are read only from it.
+			// Every thread left unread is named, since its own pull request's
+			// asks are read only from its detail; a chunk's failure has lowered
+			// the status already, a thread refused alone lowers it here.
 			if refused[id] {
 				out.Health.Lower(health.Degraded, health.GitHubFailed)
-				detail(a.thread.itemID() + ": github.com sent no detail of it, so lookout could not read what it asks of you")
 			}
+			detail(a.thread.itemID() + ": lookout could not read its detail, so what it asks of you may be missing")
 			for _, kind := range a.kinds {
 				keep(a.thread, kind, "")
 			}
@@ -383,6 +405,10 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 		}
 		if !slices.Contains(owners, strings.ToLower(t.Repository.Owner.Login)) {
 			fenced[t.itemID()] = true
+			continue
+		}
+		// A thread closed or merged since the search asks nothing more.
+		if t.State != "OPEN" {
 			continue
 		}
 		for _, kind := range a.kinds {
@@ -400,7 +426,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 				at, answered, mentioned, located := mention(t, login)
 				switch {
 				case !located:
-					keep(t, kind, "github.com lists a mention of you that lookout could not find among its latest "+strconv.Itoa(eventsBound)+" events")
+					keep(t, kind, "github.com lists a mention of you that lookout could not find in what it reads of the thread")
 				case mentioned:
 					add(t, kind, at, answered)
 				}
@@ -418,7 +444,12 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 			if at, answered, ok := changesRequested(t, login); ok {
 				add(t, kindChangesRequested, at, answered)
 			}
-			if at, answered, ok := replied(t, login); ok {
+			at, answered, ok, undecided := replied(t, login)
+			if undecided {
+				out.Health.Lower(health.Degraded, health.Truncated)
+				detail(t.itemID() + ": a review thread whose latest " + strconv.Itoa(threadCommentsBound) + " comments are a bot's, so who spoke last before them is unread")
+			}
+			if ok {
 				add(t, kindReplied, at, answered)
 			}
 		}
@@ -539,8 +570,18 @@ func reviewRequest(t thread, login string) (at time.Time, listed, located bool) 
 // asks anything. located is false where GitHub's search reports a mention that
 // none of the events read records.
 func mention(t thread, login string) (at time.Time, answered *time.Time, mentioned, located bool) {
-	words := allWords(t)
-	answered = latestBy(words, login)
+	answered = latestBy(allWords(t), login)
+	// Only a description or a comment can be the mention: GitHub records no
+	// event for one in a review or a review comment.
+	sources := make([]word, 0)
+	if at := parseTime(t.CreatedAt); !at.IsZero() {
+		sources = append(sources, word{t.Author, at})
+	}
+	for _, c := range t.Comments.Nodes {
+		if at := parseTime(c.CreatedAt); !at.IsZero() {
+			sources = append(sources, word{c.Author, at})
+		}
+	}
 	events := timeline(t)
 	slices.SortFunc(events, func(a, b event) int { return b.at.Compare(a.at) })
 	for _, e := range events {
@@ -548,22 +589,35 @@ func mention(t thread, login string) (at time.Time, answered *time.Time, mention
 			continue
 		}
 		located = true
-		// The mention is the latest word written up to the event, within the
-		// lag GitHub stamps it with; where none is, as for an edited comment,
-		// who asked is unknown and the event's own time is the ask.
+		// The mention is a word written up to the event, within the lag
+		// GitHub stamps it with. Which one the event links is not sent, so the
+		// latest that can ask is taken: a bot writing beside a person's
+		// mention then never hides it, though a person writing beside a bot's
+		// mention is taken as asking, which shows an ask rather than hides
+		// one. Where none is written, as for an edited comment, who asked is
+		// unknown and the event's own time is the ask.
 		var by *word
-		for i := range words {
-			w := &words[i]
-			if !w.at.After(e.at) && !w.at.Before(e.at.Add(-mentionLag)) && (by == nil || w.at.After(by.at)) {
+		written := false
+		for i := range sources {
+			w := &sources[i]
+			if w.at.After(e.at) || w.at.Before(e.at.Add(-mentionLag)) {
+				continue
+			}
+			written = true
+			if w.who.asks(login) && (by == nil || w.at.After(by.at)) {
 				by = w
 			}
 		}
-		if by == nil {
+		switch {
+		case by != nil:
+			return by.at, answered, true, true
+		case !written:
 			return e.at, answered, true, true
 		}
-		if by.who.asks(login) {
-			return by.at, answered, true, true
-		}
+	}
+	// A mention asking something may lie beyond the events read.
+	if c := t.TimelineItems; c.TotalCount > len(c.Nodes) {
+		located = false
 	}
 	return time.Time{}, nil, false, located
 }
@@ -632,10 +686,7 @@ func changesRequested(t thread, login string) (at time.Time, answered *time.Time
 // last word, a bot's words aside: at is the latest such word, and answered the
 // user's latest word in the threads that wait. Where none waits, at is the
 // latest word anyone else wrote and answered the user's latest.
-func replied(t thread, login string) (at time.Time, answered *time.Time, ok bool) {
-	if t.ReviewThreads == nil {
-		return time.Time{}, nil, false
-	}
+func replied(t thread, login string) (at time.Time, answered *time.Time, ok, undecided bool) {
 	var waitAsk, waitAnswer, allAsk, allAnswer time.Time
 	for _, th := range t.ReviewThreads.Nodes {
 		if th.IsResolved {
@@ -658,6 +709,12 @@ func replied(t thread, login string) (at time.Time, answered *time.Time, ok bool
 				theirs = later(theirs, created)
 			}
 		}
+		// The comments read are a thread's latest, so a person's word among
+		// them is its latest; where none is and more were left unread, who
+		// spoke last is unknown.
+		if last == nil && th.Comments.TotalCount > len(th.Comments.Nodes) {
+			undecided = true
+		}
 		if theirs.IsZero() {
 			continue
 		}
@@ -668,11 +725,11 @@ func replied(t thread, login string) (at time.Time, answered *time.Time, ok bool
 	}
 	switch {
 	case !waitAsk.IsZero():
-		return waitAsk, timePtr(waitAnswer), true
+		return waitAsk, timePtr(waitAnswer), true, undecided
 	case !allAsk.IsZero():
-		return allAsk, timePtr(allAnswer), true
+		return allAsk, timePtr(allAnswer), true, undecided
 	}
-	return time.Time{}, nil, false
+	return time.Time{}, nil, false, undecided
 }
 
 // event is one timeline event with its time read.

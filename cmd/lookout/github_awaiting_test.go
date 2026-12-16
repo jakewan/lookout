@@ -297,6 +297,8 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 		// shared is a failure the github input meets too, which says nothing
 		// of whether a failure here reaches it.
 		shared bool
+		// named is a thread a detail must name besides detail's.
+		named string
 	}{
 		{
 			name: "gh not logged in", gh: `echo "not logged in to any hosts" >&2; exit 1`,
@@ -309,8 +311,70 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			setup: func(g *githubFake) {
 				g.respond = onDetail(func(w http.ResponseWriter) { http.Error(w, "upstream", http.StatusBadGateway) })
 			},
-			status: "degraded", reasons: []string{"github_failed"}, detail: "github.com answered 502",
+			status: "degraded", reasons: []string{"github_failed"}, detail: "github.com answered 502", named: "alice/app#7",
 			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// A person's mention is the ask, though a bot wrote between it and
+			// the event GitHub stamps a moment later.
+			name: "a mention beside a bot's comment",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true,
+					comments: []ghComment{{login: "bob", at: 2 * time.Hour}, {login: "deploy-bot", bot: true, at: 2*time.Hour - time.Second}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "ok", reasons: []string{},
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2 * time.Hour),
+		},
+		{
+			// The events read name only a bot's mention; an older one beyond
+			// them may be a person's, so the search's word is kept.
+			name: "a person's mention beyond the events read",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true,
+					comments:     []ghComment{{login: "deploy-bot", bot: true, at: 2 * time.Hour}},
+					events:       []ghEvent{mentionIn(2 * time.Hour)},
+					hiddenEvents: 1,
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(time.Hour),
+		},
+		{
+			// A thread's last comments read are a bot's; who spoke last
+			// before them is beyond what was read.
+			name: "a review thread whose comments read are all a bot's",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true,
+					threads: []ghThread{{comments: []ghComment{{login: "ci-bot", bot: true, at: time.Hour}}, hidden: 1}},
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/lib#9",
+		},
+		{
+			// A connection GitHub sends as null is unread, not empty.
+			name: "review requests sent as null",
+			setup: func(g *githubFake) {
+				g.nodes[0].nullRequests = true
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/app#7",
+			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// The search found it open; it closed before its detail was read.
+			name: "a thread closed since the search",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", closedSince: true, updated: time.Hour, mentioned: true,
+					comments: []ghComment{{login: "bob", at: 2 * time.Hour}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "ok", reasons: []string{},
 		},
 		{
 			name: "more matches than search returns",
@@ -405,8 +469,10 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			if h.Status != tc.status || !slices.Equal(h.Reasons, tc.reasons) {
 				t.Errorf("health = %s %v, want %s %v (details %q)", h.Status, h.Reasons, tc.status, tc.reasons, h.Details)
 			}
-			if !slices.ContainsFunc(h.Details, func(d string) bool { return strings.Contains(d, tc.detail) }) {
-				t.Errorf("details = %q, want one saying %q", h.Details, tc.detail)
+			for _, want := range []string{tc.detail, tc.named} {
+				if want != "" && !slices.ContainsFunc(h.Details, func(d string) bool { return strings.Contains(d, want) }) {
+					t.Errorf("details = %q, want one saying %q", h.Details, want)
+				}
 			}
 			ids := []string{}
 			for _, e := range *doc.Awaiting {

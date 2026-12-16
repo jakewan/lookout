@@ -90,6 +90,15 @@ type ghNode struct {
 	// hiddenReviewers is how many reviewers' latest opinions it has beyond
 	// what reviews give it, counted in totalCount but never sent.
 	hiddenReviewers int
+	// hiddenEvents is how many older timeline events of the kinds asked for
+	// it has beyond events, counted in totalCount but never sent.
+	hiddenEvents int
+	// nullRequests sends its review requests as null with no error, as a
+	// nullable connection GitHub could not fill may be sent.
+	nullRequests bool
+	// closedSince makes a search find it open and its detail read it closed,
+	// as when it closes between the two queries.
+	closedSince bool
 	// detailRefused makes GitHub refuse it to a query by global id, as an
 	// organization's access policy can: a null node and an error at its path.
 	detailRefused bool
@@ -115,6 +124,9 @@ type ghReview struct {
 type ghThread struct {
 	resolved bool
 	comments []ghComment
+	// hidden is how many older comments it has beyond comments, counted in
+	// totalCount but never sent.
+	hidden int
 }
 
 // ghEvent is one timeline event: kind review_requested, asking login, or
@@ -566,12 +578,12 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 		}
 		return map[string]any{"__typename": "User", "login": login}
 	}
-	comments := func(cs []ghComment) map[string]any {
+	comments := func(cs []ghComment, hidden int) map[string]any {
 		nodes := make([]any, 0, len(cs))
 		for _, c := range cs {
 			nodes = append(nodes, map[string]any{"author": actor(c.login, c.bot), "createdAt": stamp(c.at)})
 		}
-		return map[string]any{"nodes": nodes}
+		return map[string]any{"totalCount": len(nodes) + hidden, "nodes": nodes}
 	}
 	reviewer := func(who string) map[string]any {
 		if slug, ok := strings.CutPrefix(who, "team:"); ok {
@@ -595,6 +607,9 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			continue
 		}
 		doc := n.json()
+		if n.closedSince {
+			doc["state"] = "CLOSED"
+		}
 		author := n.author
 		if author == "" {
 			author = "bob"
@@ -603,7 +618,7 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			}
 		}
 		doc["author"] = actor(author, false)
-		doc["comments"] = comments(n.comments)
+		doc["comments"] = comments(n.comments, 0)
 		events := make([]any, 0, len(n.events))
 		for _, e := range n.events {
 			switch e.kind {
@@ -615,13 +630,16 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				g.t.Errorf("event kind %q", e.kind)
 			}
 		}
-		doc["timelineItems"] = map[string]any{"nodes": events}
+		doc["timelineItems"] = map[string]any{"totalCount": len(events) + n.hiddenEvents, "nodes": events}
 		if n.pr {
 			requests := make([]any, 0, len(n.requested))
 			for _, who := range n.requested {
 				requests = append(requests, map[string]any{"requestedReviewer": reviewer(who)})
 			}
 			doc["reviewRequests"] = map[string]any{"totalCount": len(requests), "nodes": requests}
+			if n.nullRequests {
+				doc["reviewRequests"] = nil
+			}
 			reviews := make([]any, 0, len(n.reviews))
 			for _, r := range n.reviews {
 				reviews = append(reviews, map[string]any{"author": actor(r.login, r.bot), "state": r.state, "submittedAt": stamp(r.at)})
@@ -651,7 +669,7 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			doc["latestOpinionatedReviews"] = map[string]any{"totalCount": len(opinionated) + n.hiddenReviewers, "nodes": opinionated}
 			threads := make([]any, 0, len(n.threads))
 			for _, th := range n.threads {
-				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments)})
+				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments, th.hidden)})
 			}
 			doc["reviewThreads"] = map[string]any{"totalCount": len(threads) + n.hiddenThreads, "nodes": threads}
 		}
