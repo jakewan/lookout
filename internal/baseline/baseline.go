@@ -259,7 +259,8 @@ func Derive(history []Record, cfg *config.Config, out readout.Readout, gestures 
 	for _, h := range out.Health {
 		r.Health = append(r.Health, Health{Input: h.Input, Status: h.Status})
 		// Nothing the record counts is read from an awaiting input, so its
-		// failing leaves the counts whole; its status is still kept above.
+		// failing leaves the counts whole; where the readout carries one, its
+		// status is still kept above.
 		if slices.Contains(out.AwaitingInputs, h.Input) {
 			continue
 		}
