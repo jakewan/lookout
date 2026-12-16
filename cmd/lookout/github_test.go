@@ -99,6 +99,12 @@ type ghNode struct {
 	// closedSince makes a search find it open and its detail read it closed,
 	// as when it closes between the two queries.
 	closedSince bool
+	// threadsError makes GitHub fail its review threads alone: the field is
+	// null and an error names its path, while the rest of the node is sent.
+	threadsError bool
+	// threadError makes GitHub fail its first review thread alone, sending
+	// that thread as null inside an otherwise whole list.
+	threadError bool
 	// detailRefused makes GitHub refuse it to a query by global id, as an
 	// organization's access policy can: a null node and an error at its path.
 	detailRefused bool
@@ -109,6 +115,8 @@ type ghComment struct {
 	login string
 	bot   bool
 	at    time.Duration
+	// edited is how long ago it was last edited, or zero for never.
+	edited time.Duration
 }
 
 // ghReview is one submitted review, in GitHub's states: APPROVED,
@@ -581,7 +589,11 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 	comments := func(cs []ghComment, hidden int) map[string]any {
 		nodes := make([]any, 0, len(cs))
 		for _, c := range cs {
-			nodes = append(nodes, map[string]any{"author": actor(c.login, c.bot), "createdAt": stamp(c.at)})
+			doc := map[string]any{"author": actor(c.login, c.bot), "createdAt": stamp(c.at), "lastEditedAt": nil}
+			if c.edited != 0 {
+				doc["lastEditedAt"] = stamp(c.edited)
+			}
+			nodes = append(nodes, doc)
 		}
 		return map[string]any{"totalCount": len(nodes) + hidden, "nodes": nodes}
 	}
@@ -672,6 +684,14 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				threads = append(threads, map[string]any{"isResolved": th.resolved, "comments": comments(th.comments, th.hidden)})
 			}
 			doc["reviewThreads"] = map[string]any{"totalCount": len(threads) + n.hiddenThreads, "nodes": threads}
+			if n.threadError && len(threads) > 0 {
+				threads[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewThreads", "nodes", 0}, "message": "Something went wrong while executing your query."})
+			}
+			if n.threadsError {
+				doc["reviewThreads"] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewThreads"}, "message": "Something went wrong while executing your query."})
+			}
 		}
 		nodes = append(nodes, doc)
 	}

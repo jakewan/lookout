@@ -226,44 +226,55 @@ func TestReadKeepsChangesRequestedThroughAReviewersComments(t *testing.T) {
 }
 
 func TestReadKeepsGitHubRepliesOwedOutsideTheOwnerFence(t *testing.T) {
-	f := newFixture(t)
-	f.write("personal.yml", asksOnly)
-	moved := ghNode{
-		repo: "mallory/loot", number: 9, title: "mallory", state: "OPEN", updated: time.Hour, mentioned: true,
-		comments: []ghComment{{login: "bob", at: time.Hour}}, events: []ghEvent{mentionIn(time.Hour)},
-	}
-	fake := f.withGitHub(moved)
-	// A repository transferred out of alice's account still answers her
-	// search, under its new owner.
-	fake.respond = func(w http.ResponseWriter, r ghRequest) bool {
-		q, ok := r.variables["q"].(string)
-		if !ok || !strings.Contains(q, "mentions:@me") {
-			return false
-		}
-		writeJSON(t, w, map[string]any{"data": map[string]any{
-			"search":    map[string]any{"issueCount": 1, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": "1"}, "nodes": []any{moved.json()}},
-			"rateLimit": rateLimit(),
-		}})
-		return true
-	}
+	for _, partial := range []bool{false, true} {
+		// A thread moved out of the fence between the search and its detail is
+		// kept out by the owner its detail names, even where GitHub sends that
+		// detail only in part, rather than what the search said standing in.
+		name := map[bool]string{false: "whole detail", true: "detail sent in part"}[partial]
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("personal.yml", asksOnly)
+			moved := ghNode{
+				pr: partial, threadsError: partial, nodeID: "T_moved",
+				repo: "mallory/loot", number: 9, title: "mallory", state: "OPEN", updated: time.Hour, mentioned: true,
+				comments: []ghComment{{login: "bob", at: time.Hour}}, events: []ghEvent{mentionIn(time.Hour)},
+			}
+			fake := f.withGitHub(moved)
+			// The search still finds it under alice's account; the detail asked
+			// a moment later names its new owner.
+			searched := moved
+			searched.repo, searched.title = "alice/loot", "loot"
+			fake.respond = func(w http.ResponseWriter, r ghRequest) bool {
+				q, ok := r.variables["q"].(string)
+				if !ok || !strings.Contains(q, "mentions:@me") {
+					return false
+				}
+				writeJSON(t, w, map[string]any{"data": map[string]any{
+					"search":    map[string]any{"issueCount": 1, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": "1"}, "nodes": []any{searched.json()}},
+					"rateLimit": rateLimit(),
+				}})
+				return true
+			}
 
-	code, stdout, stderr := f.run("read", "--json")
+			code, stdout, stderr := f.run("read", "--json")
 
-	if code != 0 {
-		t.Fatalf("exit code = %d, stderr = %q", code, stderr)
-	}
-	if strings.Contains(strings.ToLower(stdout), "mallory") {
-		t.Errorf("stdout names a repository the fence keeps out:\n%s", stdout)
-	}
-	var doc readoutDoc
-	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
-		t.Fatal(err)
-	}
-	if got := awaitingIDs(doc); len(got) != 0 {
-		t.Errorf("awaiting = %v, want none", got)
-	}
-	if h := doc.health(t, "asks"); h.Status != "ok" || h.ExcludedCount == nil || *h.ExcludedCount != 1 {
-		t.Errorf("health = %+v, want ok with one excluded", h)
+			if code != 0 {
+				t.Fatalf("exit code = %d, stderr = %q", code, stderr)
+			}
+			if strings.Contains(strings.ToLower(stdout), "mallory") {
+				t.Errorf("stdout names a repository the fence keeps out:\n%s", stdout)
+			}
+			var doc readoutDoc
+			if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+				t.Fatal(err)
+			}
+			if got := awaitingIDs(doc); len(got) != 0 {
+				t.Errorf("awaiting = %v, want none", got)
+			}
+			if h := doc.health(t, "asks"); h.Status != "ok" || h.ExcludedCount == nil || *h.ExcludedCount != 1 {
+				t.Errorf("health = %+v, want ok with one excluded", h)
+			}
+		})
 	}
 }
 
@@ -315,8 +326,10 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
 		},
 		{
-			// A person's mention is the ask, though a bot wrote between it and
-			// the event GitHub stamps a moment later.
+			// A person and a bot both wrote just before the event, and the
+			// event does not say which mentioned the user: the person's word is
+			// shown, since a bot's would hide it, and the input says it could
+			// not tell.
 			name: "a mention beside a bot's comment",
 			setup: func(g *githubFake) {
 				g.nodes = []ghNode{{
@@ -325,8 +338,99 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 					events:   []ghEvent{mentionIn(2 * time.Hour)},
 				}}
 			},
-			status: "ok", reasons: []string{},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
 			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2 * time.Hour),
+		},
+		{
+			// The same evidence where the bot made the mention reads the same.
+			name: "a bot's mention beside a person's comment",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true,
+					comments: []ghComment{{login: "bob", at: 2 * time.Hour}, {login: "deploy-bot", bot: true, at: 2*time.Hour - time.Second}},
+					events:   []ghEvent{mentionIn(2*time.Hour - time.Second)},
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2 * time.Hour),
+		},
+		{
+			// No word was written or edited just before the event, so who
+			// asked is unknown: the ask shows, dated by the event, and the
+			// input says it could not tell.
+			name: "a mention with no word beside it",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true,
+					comments: []ghComment{{login: "bob", at: 5 * time.Hour}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2*time.Hour - 2*time.Second),
+		},
+		{
+			// A mention added by editing an older comment is dated by the
+			// edit, so a bot writing a moment before it does not take it.
+			name: "a mention edited in beside a bot's comment",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true,
+					comments: []ghComment{{login: "bob", at: 5 * time.Hour, edited: 2 * time.Hour}, {login: "deploy-bot", bot: true, at: 2*time.Hour + 20*time.Second}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2 * time.Hour),
+		},
+		{
+			// Review requests sent as null leave the asks read from elsewhere
+			// on the user's own pull request to be read.
+			name: "an own pull request whose review requests are null",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, nullRequests: true,
+					reviews: []ghReview{{login: "carl", state: "CHANGES_REQUESTED", at: 3 * time.Hour}},
+					threads: []ghThread{{comments: []ghComment{{login: "carl", at: 3 * time.Hour}}}},
+				}}
+			},
+			status: "ok", reasons: []string{},
+			waiting: []string{"alice/lib#9:changes_requested", "alice/lib#9:replied"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// A thread read as closed asks nothing, whatever else is unread.
+			name: "a closed thread whose review requests are null",
+			setup: func(g *githubFake) {
+				g.nodes[0].closedSince = true
+				g.nodes[0].nullRequests = true
+			},
+			status: "ok", reasons: []string{},
+		},
+		{
+			// GitHub fails one review thread inside an otherwise whole list:
+			// the ask that thread may hold is unread, and the input says so.
+			name: "one review thread failing alone",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, threadError: true,
+					threads: []ghThread{{comments: []ghComment{{login: "carl", at: 3 * time.Hour}}}},
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
+		},
+		{
+			// GitHub fails one field of a node and sends the rest: what the
+			// rest tells is read, and what the failed field tells is reported
+			// unread.
+			name: "review threads failing alone",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					pr: true, repo: "alice/lib", number: 9, title: "Rework parser", state: "OPEN", updated: time.Hour, authored: true, threadsError: true,
+					reviews: []ghReview{{login: "carl", state: "CHANGES_REQUESTED", at: 4 * time.Hour}},
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/lib#9",
+			waiting: []string{"alice/lib#9:changes_requested"}, asked: stamp(4 * time.Hour),
 		},
 		{
 			// The events read name only a bot's mention; an older one beyond
