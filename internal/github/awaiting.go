@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -268,9 +269,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 			stopped = df.stops()
 			continue
 		}
-		for id, t := range threads {
-			detailed[id] = t
-		}
+		maps.Copy(detailed, threads)
 	}
 
 	status := health.Degraded
