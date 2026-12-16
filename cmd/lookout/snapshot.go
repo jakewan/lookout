@@ -61,7 +61,10 @@ func snapshotOnce(ctx context.Context, env environment, setting string, diag *lo
 	if err != nil || done {
 		return done, err
 	}
-	r, again, err := readSetting(ctx, env, setting)
+	// Nothing the record counts is read from replies owed, so those read from
+	// a forge are left unread rather than spend its rate limit, which the
+	// merged pull requests read below share.
+	r, again, err := readSetting(ctx, env, setting, readsForge)
 	if err != nil || again {
 		return false, err
 	}

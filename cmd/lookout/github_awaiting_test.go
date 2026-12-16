@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -726,5 +727,119 @@ func TestAddingAGitHubRepliesOwedInputLeavesDiscoveryUnchanged(t *testing.T) {
 	f.write("personal.yml", strings.Replace(githubOnly, "workstreams: []", "  - name: asks\n    kind: awaiting\n    forge: github\nworkstreams: []", 1))
 	if b := f.snapshot(); b.DiscoveryChanged {
 		t.Error("discovery_changed = true after adding an input reading replies owed")
+	}
+}
+
+// asksFirst lists the replies owed ahead of the github input whose token, and
+// so whose rate limit, they share.
+const asksFirst = `
+forge_owners: [alice]
+inputs:
+  - name: asks
+    kind: awaiting
+    forge: github
+  - name: hub
+    kind: github
+workstreams:
+  - name: review
+    members: ["hub:alice/app#7"]
+`
+
+// reviewAsked is a pull request whose review is asked of the user.
+var reviewAsked = ghNode{
+	pr: true, repo: "alice/app", number: 7, title: "Add search", state: "OPEN", updated: time.Hour,
+	reviewRequested: true, requested: []string{viewer},
+	events: []ghEvent{{kind: "review_requested", login: viewer, at: time.Hour}},
+}
+
+// TestGitHubRepliesOwedAreReadAfterEveryOtherInput pins that, within one run,
+// the replies owed on github.com are read after every other input wherever the
+// configuration lists them, so a rate limit running out during the run meets
+// them rather than the github input workstreams are built from, and that the
+// readout still keeps the configuration's order.
+func TestGitHubRepliesOwedAreReadAfterEveryOtherInput(t *testing.T) {
+	f := newFixture(t)
+	f.write("personal.yml", asksFirst)
+	fake := f.withGitHub(reviewAsked)
+	// The replies owed open with a viewer query, which nothing else sends;
+	// from that request on, the limit is spent.
+	var spent atomic.Bool
+	fake.respond = func(w http.ResponseWriter, r ghRequest) bool {
+		if strings.Contains(r.query, "viewer {") {
+			spent.Store(true)
+		}
+		if !spent.Load() {
+			return false
+		}
+		writeJSON(t, w, map[string]any{"data": nil, "errors": []any{map[string]any{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}}})
+		return true
+	}
+
+	doc := f.read()
+
+	if h := doc.health(t, "hub"); h.Status != "ok" {
+		t.Errorf("hub health = %+v, want ok: the github input is read before the replies owed spend the limit", h)
+	}
+	if ws := doc.Workstreams[0]; len(ws.Items) != 1 || len(ws.MembersUnread) != 0 {
+		t.Errorf("review items = %v, members unread = %v, want its member read", ws.Items, ws.MembersUnread)
+	}
+	if h := doc.health(t, "asks"); !slices.Contains(h.Reasons, "rate_limited") {
+		t.Errorf("asks health = %+v, want rate_limited", h)
+	}
+	names := make([]string, 0, len(doc.Health))
+	for _, h := range doc.Health {
+		names = append(names, h.Input)
+	}
+	if !slices.Equal(names, []string{"asks", "hub"}) {
+		t.Errorf("health lists %v, want the configuration's order", names)
+	}
+	if doc.AwaitingInputs == nil || !slices.Equal(*doc.AwaitingInputs, []string{"asks"}) {
+		t.Errorf("awaiting_inputs = %v, want [asks]", doc.AwaitingInputs)
+	}
+}
+
+// TestSnapshotLeavesGitHubRepliesOwedUnread pins that a snapshot, which counts
+// nothing from replies owed, spends no request on reading them on github.com
+// and records no health for them, while it still reads the github input and the
+// merged pull requests.
+func TestSnapshotLeavesGitHubRepliesOwedUnread(t *testing.T) {
+	f := newFixture(t)
+	f.write("personal.yml", withHubAsks)
+	fake := f.withGitHub(reviewAsked)
+
+	b := f.snapshot()
+
+	fake.mu.Lock()
+	for _, r := range fake.requests {
+		if strings.Contains(r.query, "viewer {") {
+			t.Error("snapshot asked whose token it holds, which only reading replies owed needs")
+		}
+		if _, ok := r.variables["ids"]; ok {
+			t.Errorf("snapshot read thread details (ids %v), which only reading replies owed needs", r.variables["ids"])
+		}
+	}
+	merged := fake.mergedSearches
+	fake.mu.Unlock()
+	for _, q := range fake.searches() {
+		if slices.Contains([]string{
+			"is:pr is:open user-review-requested:@me user:alice",
+			"is:open mentions:@me user:alice",
+			"is:pr is:open author:@me user:alice",
+		}, q) {
+			t.Errorf("snapshot searched %q for replies owed", q)
+		}
+	}
+	if merged == 0 {
+		t.Error("snapshot did not search for merged pull requests")
+	}
+	inputs := map[string]string{}
+	for _, h := range b.Health {
+		inputs[h.Input] = h.Status
+	}
+	if _, ok := inputs["asks"]; ok || inputs["hub"] != "ok" {
+		t.Errorf("health = %+v, want hub ok and no record of the replies owed, which snapshot does not read", b.Health)
+	}
+	if b.Incomplete {
+		t.Error("incomplete = true, want false")
 	}
 }
