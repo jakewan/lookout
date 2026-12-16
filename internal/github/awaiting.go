@@ -77,11 +77,11 @@ reviewRequests(first: ` + strconv.Itoa(requestsBound) + `) { totalCount nodes { 
 reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename login } state submittedAt } }
 latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
 reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { totalCount nodes { author { __typename login } createdAt } } } }
-comments(last: ` + strconv.Itoa(commentsBound) + `) { nodes { author { __typename login } createdAt lastEditedAt } }
+comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
 timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
 }
 ... on Issue { id number title url state createdAt lastEditedAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
-comments(last: ` + strconv.Itoa(commentsBound) + `) { nodes { author { __typename login } createdAt lastEditedAt } }
+comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
 timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [MENTIONED_EVENT]) { totalCount nodes { __typename ... on MentionedEvent { createdAt actor { login } } } }
 }
 }
@@ -136,7 +136,8 @@ type thread struct {
 		} `json:"nodes"`
 	} `json:"reviewThreads"`
 	Comments *struct {
-		Nodes []comment `json:"nodes"`
+		TotalCount int       `json:"totalCount"`
+		Nodes      []comment `json:"nodes"`
 	} `json:"comments"`
 	// TimelineItems' totalCount counts only the event kinds asked for.
 	TimelineItems *struct {
@@ -538,27 +539,54 @@ func (r *Reader) details(ctx context.Context, token string, ids []string) (read 
 	if len(data.Nodes) != len(ids) {
 		return nil, nil, nil, unreadable()
 	}
-	spoiled := map[int]bool{}
+	spoiled := map[int][]string{}
 	for _, e := range errs {
 		i, ok := nodeIndex(e)
 		if !ok || i < 0 || i >= len(ids) {
 			return nil, nil, nil, e.failure()
 		}
-		spoiled[i] = true
+		field := ""
+		if len(e.Path) > 2 {
+			field, _ = e.Path[2].(string)
+		}
+		spoiled[i] = append(spoiled[i], field)
 	}
 	read = make(map[string]thread, len(ids))
 	for i, t := range data.Nodes {
-		switch {
-		case t == nil:
+		if t == nil {
 			unsent = append(unsent, ids[i])
-		case spoiled[i]:
-			partial = append(partial, ids[i])
-			read[ids[i]] = *t
-		default:
-			read[ids[i]] = *t
+			continue
 		}
+		if fields, ok := spoiled[i]; ok {
+			partial = append(partial, ids[i])
+			for _, field := range fields {
+				t.unread(field)
+			}
+		}
+		read[ids[i]] = *t
 	}
 	return read, unsent, partial, nil
+}
+
+// unread drops the connection an error fell inside, so every rule reads it as
+// unsent rather than as a list missing what GitHub failed to send: a failed
+// element arrives as an empty slot, which would read as a reviewer who is not
+// the user or a review thread with nothing in it.
+func (t *thread) unread(field string) {
+	switch field {
+	case "reviewRequests":
+		t.ReviewRequests = nil
+	case "reviews":
+		t.Reviews = nil
+	case "latestOpinionatedReviews":
+		t.LatestOpinionatedReviews = nil
+	case "reviewThreads":
+		t.ReviewThreads = nil
+	case "comments":
+		t.Comments = nil
+	case "timelineItems":
+		t.TimelineItems = nil
+	}
 }
 
 // nodeIndex is the index of the node an error names in a nodes(ids:) answer,
@@ -654,7 +682,10 @@ func mention(t thread, login string) (at time.Time, answered *time.Time, mention
 		switch {
 		case by != nil:
 			return by.at, answered, true, true, other
-		case !other:
+		case !other, t.Comments.TotalCount > len(t.Comments.Nodes):
+			// Nothing read lies there, or only words that cannot ask do while
+			// comments before those read may hold the one that did: who asked
+			// is undecided.
 			return e.at, answered, true, true, true
 		}
 	}

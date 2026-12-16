@@ -105,6 +105,13 @@ type ghNode struct {
 	// threadError makes GitHub fail its first review thread alone, sending
 	// that thread as null inside an otherwise whole list.
 	threadError bool
+	// requestError makes GitHub fail its first review request alone, sending
+	// it as null inside an otherwise whole list.
+	requestError bool
+	// authorError makes GitHub fail the author of its opening alone.
+	authorError bool
+	// hiddenComments is how many comments precede those GitHub sends.
+	hiddenComments int
 	// detailRefused makes GitHub refuse it to a query by global id, as an
 	// organization's access policy can: a null node and an error at its path.
 	detailRefused bool
@@ -630,7 +637,11 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			}
 		}
 		doc["author"] = actor(author, false)
-		doc["comments"] = comments(n.comments, 0)
+		if n.authorError {
+			doc["author"] = nil
+			errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "author"}, "message": "Something went wrong while executing your query."})
+		}
+		doc["comments"] = comments(n.comments, n.hiddenComments)
 		events := make([]any, 0, len(n.events))
 		for _, e := range n.events {
 			switch e.kind {
@@ -651,6 +662,10 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 			doc["reviewRequests"] = map[string]any{"totalCount": len(requests), "nodes": requests}
 			if n.nullRequests {
 				doc["reviewRequests"] = nil
+			}
+			if n.requestError && len(requests) > 0 {
+				requests[0] = nil
+				errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "reviewRequests", "nodes", 0}, "message": "Something went wrong while executing your query."})
 			}
 			reviews := make([]any, 0, len(n.reviews))
 			for _, r := range n.reviews {

@@ -370,6 +370,35 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2*time.Hour - 2*time.Second),
 		},
 		{
+			// Only a bot's word is read beside the event, but comments before
+			// those read may hold a person's: who asked is undecided, so the
+			// mention shows, dated by the event, and the input says so.
+			name: "a mention beside a bot's comment, past the comments read",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true, hiddenComments: 1,
+					comments: []ghComment{{login: "deploy-bot", bot: true, at: 2*time.Hour - time.Second}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "degraded", reasons: []string{"truncated"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2*time.Hour - 2*time.Second),
+		},
+		{
+			// GitHub fails a field no ask is read from alone: the asks are
+			// still read, and the input says part of the thread was not.
+			name: "the opening's author failing alone",
+			setup: func(g *githubFake) {
+				g.nodes = []ghNode{{
+					repo: "alice/app", number: 3, title: "Crash", state: "OPEN", updated: time.Hour, mentioned: true, authorError: true,
+					comments: []ghComment{{login: "bob", at: 2 * time.Hour}},
+					events:   []ghEvent{mentionIn(2 * time.Hour)},
+				}}
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/app#3",
+			waiting: []string{"alice/app#3:mentioned"}, asked: stamp(2 * time.Hour),
+		},
+		{
 			// A mention added by editing an older comment is dated by the
 			// edit, so a bot writing a moment before it does not take it.
 			name: "a mention edited in beside a bot's comment",
@@ -464,6 +493,16 @@ func TestReadGitHubRepliesOwedHealth(t *testing.T) {
 			name: "review requests sent as null",
 			setup: func(g *githubFake) {
 				g.nodes[0].nullRequests = true
+			},
+			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/app#7",
+			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
+		},
+		{
+			// A reviewer GitHub failed to send may be the user, so the
+			// request the search found stands.
+			name: "a review request failing inside the list",
+			setup: func(g *githubFake) {
+				g.nodes[0].requestError = true
 			},
 			status: "degraded", reasons: []string{"github_failed"}, detail: "alice/app#7",
 			waiting: []string{"alice/app#7:review_requested"}, asked: stamp(3 * time.Hour),
