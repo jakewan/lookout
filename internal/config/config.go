@@ -65,8 +65,9 @@ const (
 	// KindSupplied is a file an outside supplier writes in the supplied.v1
 	// contract.
 	KindSupplied = "supplied"
-	// KindAwaiting is a file an outside supplier writes in the awaiting.v1
-	// contract: replies the user owes, which feed no workstream.
+	// KindAwaiting is replies the user owes, which feed no workstream: read
+	// live from a forge, or from a file an outside supplier writes in the
+	// awaiting.v1 contract.
 	KindAwaiting = "awaiting"
 	// KindGit is the local branches of git repositories, read live.
 	KindGit = "git"
@@ -642,12 +643,14 @@ func parse(data []byte, path string) (*Config, error) {
 		if slices.ContainsFunc(cfg.Inputs, func(i Input) bool { return i.Name == in.Name }) {
 			return nil, fmt.Errorf("input %q is listed twice", in.Name)
 		}
-		if in.Forge != "" && slices.Contains([]string{KindSupplied, KindGit, KindGitHub, KindClaudeCode}, in.Kind) {
+		// Strict decoding refuses only a key no kind takes, so a key one kind
+		// takes is refused on every other here, a kind added later included.
+		if in.Forge != "" && in.Kind != "" && in.Kind != KindAwaiting {
 			return nil, fmt.Errorf("input %q is kind %s, so forge applies only to kind awaiting: remove it", in.Name, in.Kind)
 		}
 		switch in.Kind {
 		case "":
-			return nil, fmt.Errorf("input %q needs kind: supplied, for a file an outside tool writes, awaiting, for a file of replies owed an outside tool writes, git, for local repositories, github, for pull requests and issues on github.com, or claude_code, for Claude Code sessions", in.Name)
+			return nil, fmt.Errorf("input %q needs kind: supplied, for a file an outside tool writes, awaiting, for replies owed, from github.com or a file an outside tool writes, git, for local repositories, github, for pull requests and issues on github.com, or claude_code, for Claude Code sessions", in.Name)
 		case KindSupplied:
 		case KindAwaiting:
 			// An awaiting input holds no items, so nothing is offered from it and
