@@ -102,8 +102,8 @@ func readSetting(ctx context.Context, env environment, setting string, skip func
 	return reading{cfg: cfg, dismissed: dismissed, now: now, out: readout.Build(read, readings, dismissed, now), hub: hub}, false, nil
 }
 
-// readsForge reports whether in reads the replies owed on a forge itself,
-// spending the rate limit of the token the forge's other reads use.
+// readsForge reports whether an input reads replies owed directly from a
+// forge, spending the rate limit of the token the forge's other reads use.
 func readsForge(in config.Input) bool {
 	return in.Kind == config.KindAwaiting && in.Forge != ""
 }
