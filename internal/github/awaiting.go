@@ -736,7 +736,8 @@ func automated(t thread, login string, byBots bool) bool {
 	if t.Assignees.TotalCount > len(t.Assignees.Nodes) {
 		return false
 	}
-	return !slices.ContainsFunc(t.Assignees.Nodes, func(a *actor) bool { return a.is(login) })
+	// An assignee whose login is unread may be the user.
+	return !slices.ContainsFunc(t.Assignees.Nodes, func(a *actor) bool { return a == nil || a.Login == "" || a.is(login) })
 }
 
 // mention reports the latest mention of login someone may be waiting on, and

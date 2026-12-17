@@ -102,6 +102,8 @@ type ghNode struct {
 	// assigneeError makes GitHub fail its first assignee alone, sending it as
 	// null inside an otherwise whole list.
 	assigneeError bool
+	// assigneeNull sends the first assignee as null with no error beside it.
+	assigneeNull bool
 	// closedSince makes a search find it open and its detail read it closed,
 	// as when it closes between the two queries.
 	closedSince bool
@@ -700,6 +702,9 @@ func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 				doc["assignees"] = map[string]any{"totalCount": len(assignees), "nodes": assignees}
 				if n.nullAssignees {
 					doc["assignees"] = nil
+				}
+				if n.assigneeNull && len(assignees) > 0 {
+					assignees[0] = nil
 				}
 				if n.assigneeError && len(assignees) > 0 {
 					assignees[0] = nil

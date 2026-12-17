@@ -169,6 +169,7 @@ func TestReadMarksAReviewAutomationAsked(t *testing.T) {
 		{"a bot's request on a bot's pull request you're assigned to", with(pr(true, byBot), func(n *ghNode) { n.assigned = true }), "review_requested", false, true},
 		{"a bot's pull request GitHub sends no assignees for", with(pr(true, byBot), func(n *ghNode) { n.nullAssignees = true }), "review_requested", false, true},
 		{"a bot's pull request whose assignee GitHub fails to send", with(pr(true, byBot), func(n *ghNode) { n.assigned, n.assigneeError = true, true }), "review_requested", false, false},
+		{"a bot's pull request whose assignee GitHub sends as null", with(pr(true, byBot), func(n *ghNode) { n.assigned, n.assigneeNull = true, true }), "review_requested", false, true},
 		{"a person's request GitHub sends no time for, beside a bot's", pr(true, byBot, ghEvent{kind: "review_requested", login: viewer, at: time.Hour, badTime: true}), "review_requested", false, true},
 		{"a person's request GitHub sends no reviewer for, beside a bot's", pr(true, byBot, ghEvent{kind: "review_requested", login: "-", at: time.Hour}), "review_requested", false, true},
 		{"two bots' requests on a bot's pull request", pr(true, ghEvent{kind: "review_requested", login: viewer, at: 5 * time.Hour, byBot: true}, byBot), "review_requested", true, true},
