@@ -62,7 +62,9 @@ func readOnce(ctx context.Context, env environment, setting string) (readout.Rea
 	return r.out, again, err
 }
 
-// reading is one readout together with what it was built from.
+// reading is one readout together with what it was built from: the whole
+// configuration as loaded, of which the readout leaves out any input the read
+// skipped.
 type reading struct {
 	cfg       *config.Config
 	dismissed map[string]time.Time

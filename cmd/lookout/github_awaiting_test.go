@@ -715,8 +715,8 @@ func TestGesturesRefuseAGitHubReplyOwed(t *testing.T) {
 	}
 }
 
-// TestAddingAGitHubRepliesOwedInputLeavesDiscoveryUnchanged pins that reading
-// replies owed changes nothing a snapshot counts as discovered.
+// TestAddingAGitHubRepliesOwedInputLeavesDiscoveryUnchanged pins that
+// configuring replies owed changes nothing a snapshot counts as discovered.
 func TestAddingAGitHubRepliesOwedInputLeavesDiscoveryUnchanged(t *testing.T) {
 	f := newFixture(t)
 	f.write("personal.yml", githubOnly)

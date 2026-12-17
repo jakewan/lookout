@@ -52,8 +52,8 @@ func snapshot(ctx context.Context, args []string, env environment, _ io.Writer, 
 // snapshotOnce records the day, or reports that the setting changed while its
 // inputs were read and the record must be taken again. Inputs are read without
 // holding the state, as read does; once it is held, the configuration and the
-// dismissals must still be the ones the readout was built from, or the record
-// would pair one moment's workstreams with another's gestures.
+// dismissals must still be the ones loaded before the inputs were read, or the
+// record would pair one moment's workstreams with another's gestures.
 func snapshotOnce(ctx context.Context, env environment, setting string, diag *log.Logger) (bool, error) {
 	// A date already recorded is answered before the inputs, which are the slow
 	// part, are read.
