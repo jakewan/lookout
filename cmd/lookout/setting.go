@@ -58,11 +58,13 @@ func currentReadout(ctx context.Context, env environment, setting string) (reado
 
 // readOnce builds the readout, or reports that it must be built again.
 func readOnce(ctx context.Context, env environment, setting string) (readout.Readout, bool, error) {
-	r, again, err := readSetting(ctx, env, setting)
+	r, again, err := readSetting(ctx, env, setting, nil)
 	return r.out, again, err
 }
 
-// reading is one readout together with what it was built from.
+// reading is one readout together with what it was built from: the whole
+// configuration as loaded, of which the readout leaves out any input the read
+// skipped.
 type reading struct {
 	cfg       *config.Config
 	dismissed map[string]time.Time
@@ -78,18 +80,32 @@ type reading struct {
 // before the configuration was loaded, a gesture may have changed both, and the
 // read starts over holding the lock. A gesture creates the state before it
 // changes anything, so a read that finds none afterward saw no gesture at all.
-func readSetting(ctx context.Context, env environment, setting string) (reading, bool, error) {
+// An input skip reports is neither read nor in the readout, while the reading
+// still carries the whole configuration as loaded.
+func readSetting(ctx context.Context, env environment, setting string, skip func(config.Input) bool) (reading, bool, error) {
 	cfg, dismissed, again, err := settingNow(env, setting)
 	if err != nil || again {
 		return reading{}, again, err
 	}
+	read := cfg
+	if skip != nil {
+		kept := *cfg
+		kept.Inputs = slices.DeleteFunc(slices.Clone(cfg.Inputs), skip)
+		read = &kept
+	}
 	now := env.now()
 	hub := github.NewReader(env.getenv, env.github, env.stderr, env.githubWaits)
-	readings, err := readInputs(ctx, env, cfg, now, hub)
+	readings, err := readInputs(ctx, env, read, now, hub)
 	if err != nil {
 		return reading{}, false, err
 	}
-	return reading{cfg: cfg, dismissed: dismissed, now: now, out: readout.Build(cfg, readings, dismissed, now), hub: hub}, false, nil
+	return reading{cfg: cfg, dismissed: dismissed, now: now, out: readout.Build(read, readings, dismissed, now), hub: hub}, false, nil
+}
+
+// readsForge reports whether an input reads replies owed directly from a
+// forge, spending the rate limit of the token the forge's other reads use.
+func readsForge(in config.Input) bool {
+	return in.Kind == config.KindAwaiting && in.Forge != ""
 }
 
 // settingNow loads the configuration and the dismissals together under the
@@ -133,7 +149,22 @@ func readInputs(ctx context.Context, env environment, cfg *config.Config, now ti
 	if hubs := slices.DeleteFunc(slices.Clone(cfg.Inputs), func(in config.Input) bool { return in.Kind != config.KindGitHub }); len(hubs) == 1 {
 		subject = hubs[0].Name
 	}
-	for _, in := range cfg.Inputs {
+	// Replies owed read from a forge come last, wherever the configuration
+	// lists them: they spend the rate limit the forge's other reads share, so
+	// within a run the reads workstreams are built from come first. Readings
+	// are kept by name, so the readout keeps the configuration's order.
+	order := slices.Clone(cfg.Inputs)
+	slices.SortStableFunc(order, func(a, b config.Input) int {
+		switch {
+		case readsForge(a) == readsForge(b):
+			return 0
+		case readsForge(a):
+			return 1
+		default:
+			return -1
+		}
+	})
+	for _, in := range order {
 		scope := readout.Scope{Owners: cfg.ForgeOwners, Since: now.Add(-cfg.DiscoveryWindow), Members: cfg.MemberIDs(in.Name), Keys: keys}
 		switch in.Kind {
 		case config.KindSupplied:

@@ -196,8 +196,9 @@ type Health struct {
 	Status string `json:"status"`
 }
 
-// Derive builds the record for now from the readout and the configuration it
-// was built from. history is the baseline's records, oldest first, gestures
+// Derive builds the record for now from the readout and the configuration as
+// loaded, of which the readout may leave out inputs its caller chose not to
+// read, so out.Health may name fewer inputs than cfg holds. history is the baseline's records, oldest first, gestures
 // the whole gesture log, and read the merged pull request search, nil where
 // none was made.
 func Derive(history []Record, cfg *config.Config, out readout.Readout, gestures []state.Gesture, read *MergedRead, now time.Time) (Record, error) {
@@ -259,7 +260,8 @@ func Derive(history []Record, cfg *config.Config, out readout.Readout, gestures 
 	for _, h := range out.Health {
 		r.Health = append(r.Health, Health{Input: h.Input, Status: h.Status})
 		// Nothing the record counts is read from an awaiting input, so its
-		// failing leaves the counts whole; its status is still kept above.
+		// failing leaves the counts whole; where the readout carries one, its
+		// status is still kept above.
 		if slices.Contains(out.AwaitingInputs, h.Input) {
 			continue
 		}
