@@ -30,7 +30,11 @@ const (
 // a list longer than it reads. Comments and reviews beyond theirs can hide
 // only an answer, so an ask shows waiting rather than going missing.
 const (
-	requestsBound       = 100
+	requestsBound = 100
+	// assigneesBound reads every assignee a pull request can have: GitHub's
+	// documentation of assignees caps them at 10. Were the cap raised, a list
+	// longer than this would leave an ask unmarked rather than hidden.
+	assigneesBound      = 10
 	reviewersBound      = 100
 	reviewsBound        = 50
 	threadsBound        = 50
@@ -43,7 +47,8 @@ const (
 	// stays under maxResponse.
 	detailChunk = 25
 	// recordBytes bounds one record a detail query returns, as JSON: an
-	// author's type and login, a time, and a review's state.
+	// author's type and login, a time, and a review's state, or an event's
+	// type and time with a reviewer's type and login and a requester's type.
 	recordBytes = 256
 )
 
@@ -73,12 +78,13 @@ var detailQuery = `query($ids: [ID!]!) {
 nodes(ids: $ids) {
 __typename
 ... on PullRequest { id number title url state createdAt lastEditedAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
+assignees(first: ` + strconv.Itoa(assigneesBound) + `) { totalCount nodes { login } }
 reviewRequests(first: ` + strconv.Itoa(requestsBound) + `) { totalCount nodes { requestedReviewer { __typename ... on User { login } } } }
 reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename login } state submittedAt } }
 latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
 reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { totalCount nodes { author { __typename login } createdAt } } } }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
-timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
+timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedBy: actor { __typename } requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
 }
 ... on Issue { id number title url state createdAt lastEditedAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
@@ -105,6 +111,11 @@ type thread struct {
 	UpdatedAt    string     `json:"updatedAt"`
 	Repository   repository `json:"repository"`
 	Author       *actor     `json:"author"`
+	// Assignees is present only on a pull request's detail answer.
+	Assignees *struct {
+		TotalCount int      `json:"totalCount"`
+		Nodes      []*actor `json:"nodes"`
+	} `json:"assignees"`
 	// ReviewRequests lists who is asked to review now. GitHub's documentation
 	// of requested reviewers says one who submits a review is no longer
 	// requested; were it otherwise, a review given would keep waiting.
@@ -143,9 +154,12 @@ type thread struct {
 	TimelineItems *struct {
 		TotalCount int `json:"totalCount"`
 		Nodes      []struct {
-			Typename          string `json:"__typename"`
-			CreatedAt         string `json:"createdAt"`
-			Actor             *actor `json:"actor"`
+			Typename  string `json:"__typename"`
+			CreatedAt string `json:"createdAt"`
+			Actor     *actor `json:"actor"`
+			// RequestedBy is who asked for a review, read as its type alone,
+			// which is all that tells automation from a person.
+			RequestedBy       *actor `json:"requestedBy"`
 			RequestedReviewer *actor `json:"requestedReviewer"`
 		} `json:"nodes"`
 	} `json:"timelineItems"`
@@ -335,9 +349,9 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 	}
 
 	horizon := now.Add(health.ClockTolerance)
-	add := func(t thread, kind string, askedAt time.Time, answeredAt *time.Time) {
+	add := func(t thread, kind string, askedAt time.Time, answeredAt *time.Time, byAutomation bool) {
 		id := t.itemID()
-		a := readout.Awaiting{ID: id + ":" + kind, Title: t.Title, Kind: kind, AskedAt: askedAt, AnsweredAt: answeredAt}
+		a := readout.Awaiting{ID: id + ":" + kind, Title: t.Title, Kind: kind, AskedAt: askedAt, AnsweredAt: answeredAt, Automated: byAutomation}
 		if subject != "" {
 			a.Subject = subject + ":" + id
 		}
@@ -380,7 +394,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 			out.Health.Lower(health.Degraded, reason)
 			detail(t.itemID() + ": " + why)
 		}
-		add(t, kind, updated, nil)
+		add(t, kind, updated, nil, false)
 	}
 	// unread reports what a thread's detail lacks to tell whether it is owed.
 	unread := func(t thread, what string) {
@@ -427,13 +441,13 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					keep(t, kind, health.GitHubFailed, "github.com sent no review requests or events of it, so the review asked of you is dated when it last moved")
 					continue
 				}
-				at, listed, located := reviewRequest(t, login)
+				at, byBots, listed, located := reviewRequest(t, login)
 				switch {
 				case !listed:
 				case !located:
 					keep(t, kind, health.Truncated, "github.com lists a review asked of you that lookout could not find in what it reads of the thread")
 				default:
-					add(t, kind, at, nil)
+					add(t, kind, at, nil, automated(t, login, byBots))
 				}
 			case kindMentioned:
 				if t.Comments == nil || t.TimelineItems == nil || (pr && (t.Reviews == nil || t.ReviewThreads == nil)) {
@@ -449,7 +463,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 						out.Health.Lower(health.Degraded, health.Truncated)
 						detail(t.itemID() + ": lookout could not tell who mentioned you, so a bot's mention may show as a person's")
 					}
-					add(t, kind, at, answered)
+					add(t, kind, at, answered, false)
 				}
 			}
 		}
@@ -462,7 +476,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					detail(t.itemID() + ": more reviewers than the " + strconv.Itoa(reviewersBound) + " lookout reads")
 				}
 				if at, answered, ok := changesRequested(t, login); ok {
-					add(t, kindChangesRequested, at, answered)
+					add(t, kindChangesRequested, at, answered, false)
 				}
 			}
 			if c := t.ReviewThreads; c == nil {
@@ -478,7 +492,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					detail(t.itemID() + ": a review thread whose latest " + strconv.Itoa(threadCommentsBound) + " comments are a bot's, so who spoke last before them is unread")
 				}
 				if ok {
-					add(t, kindReplied, at, answered)
+					add(t, kindReplied, at, answered, false)
 				}
 			}
 		}
@@ -585,13 +599,16 @@ type failedAt struct {
 // element is set aside, and the rest still tell what they ask. A list that
 // stands behind an ask the search found, review requests, comments or events,
 // is unread whole wherever it fails, since any element of it may hold that
-// ask or its answer.
+// ask or its answer; so is a pull request's list of assignees, any of whom may
+// be the user.
 func (t *thread) unread(failed []failedAt) {
 	drop := map[string]map[int]bool{}
 	for _, f := range failed {
 		switch f.field {
 		case "reviewRequests":
 			t.ReviewRequests = nil
+		case "assignees":
+			t.Assignees = nil
 		case "comments":
 			t.Comments = nil
 		case "timelineItems":
@@ -654,8 +671,12 @@ func nodeIndex(e gqlError) (int, bool) {
 
 // reviewRequest reports when the latest direct request for login's review was
 // made: listed says GitHub still asks it of them, located that the request was
-// found among the events read. A request read off a team never counts.
-func reviewRequest(t thread, login string) (at time.Time, listed, located bool) {
+// found among the events read, and byBots that every request read that may be
+// for them was a bot's. A request read off a team never counts. One whose
+// reviewer is unread may be for the user, and one whose time is unread still
+// says who asked, so either is weighed for byBots though neither dates the
+// request.
+func reviewRequest(t thread, login string) (at time.Time, byBots, listed, located bool) {
 	if t.ReviewRequests != nil {
 		listed = slices.ContainsFunc(t.ReviewRequests.Nodes, func(n struct {
 			RequestedReviewer *actor `json:"requestedReviewer"`
@@ -664,18 +685,59 @@ func reviewRequest(t thread, login string) (at time.Time, listed, located bool) 
 		})
 		// A list longer than what was read may hold the user further on.
 		if !listed && t.ReviewRequests.TotalCount > len(t.ReviewRequests.Nodes) {
-			return time.Time{}, true, false
+			return time.Time{}, false, true, false
 		}
 	}
 	if !listed {
-		return time.Time{}, false, false
+		return time.Time{}, false, false, false
+	}
+	byBots = true
+	if t.TimelineItems != nil {
+		for _, n := range t.TimelineItems.Nodes {
+			if n.Typename != "ReviewRequestedEvent" || (n.RequestedReviewer != nil && !n.RequestedReviewer.is(login)) {
+				continue
+			}
+			if n.RequestedBy == nil || n.RequestedBy.Typename != "Bot" {
+				byBots = false
+			}
+		}
 	}
 	for _, e := range timeline(t) {
 		if e.Typename == "ReviewRequestedEvent" && e.RequestedReviewer.is(login) && e.at.After(at) {
 			at = e.at
 		}
 	}
-	return at, true, !at.IsZero()
+	return at, byBots, true, !at.IsZero()
+}
+
+// automated reports whether a review requested of login on the pull request t
+// is one lookout can tell no person is waiting on: automation opened the pull
+// request, every request for login's review read was automation's, and login
+// is not among its assignees, as when a code-owners rule names a reviewer for
+// a dependency bot's pull request. GitHub recorded such requests with the bot
+// that opened the pull request as the one who asked, as public Dependabot pull
+// requests showed; where it records a person instead, as it may when a person
+// marks a bot's draft ready for review, the request shows among the asks
+// people make rather than going missing.
+//
+// A coding agent's pull request is a bot's too, but GitHub's documentation of
+// its agents attributes one a person delegated to that person, and the agent
+// asks that person to review it; on public agent pull requests it also
+// assigned them, which is all the API shows of the attribution. So an
+// assignment keeps the request unmarked, as it does a bot's pull request a
+// repository assigns to the user. Any person's request may be waiting on that
+// person, and a bot's request on a person's pull request on its author, so
+// neither is marked; nor is one whose author, requesters or assignees are
+// unread.
+func automated(t thread, login string, byBots bool) bool {
+	if t.Author == nil || t.Author.Typename != "Bot" || !byBots || t.Assignees == nil {
+		return false
+	}
+	if t.Assignees.TotalCount > len(t.Assignees.Nodes) {
+		return false
+	}
+	// An assignee whose login is unread may be the user.
+	return !slices.ContainsFunc(t.Assignees.Nodes, func(a *actor) bool { return a == nil || a.Login == "" || a.is(login) })
 }
 
 // mention reports the latest mention of login someone may be waiting on, and
@@ -865,6 +927,7 @@ func replied(t thread, login string) (at time.Time, answered *time.Time, ok, und
 type event struct {
 	Typename          string
 	Actor             *actor
+	RequestedBy       *actor
 	RequestedReviewer *actor
 	at                time.Time
 }
@@ -876,7 +939,7 @@ func timeline(t thread) []event {
 	out := make([]event, 0, len(t.TimelineItems.Nodes))
 	for _, n := range t.TimelineItems.Nodes {
 		if at := parseTime(n.CreatedAt); !at.IsZero() {
-			out = append(out, event{n.Typename, n.Actor, n.RequestedReviewer, at})
+			out = append(out, event{n.Typename, n.Actor, n.RequestedBy, n.RequestedReviewer, at})
 		}
 	}
 	return out

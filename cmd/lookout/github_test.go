@@ -75,8 +75,9 @@ type ghNode struct {
 	reviewRequested bool
 	mentioned       bool
 	// author is its author's login; empty is alice for one she authored and
-	// bob otherwise.
-	author string
+	// bob otherwise. authorBot makes GitHub type that author a bot.
+	author    string
+	authorBot bool
 	// requested is who GitHub lists as asked to review it: a login, or
 	// team:<slug> for a team.
 	requested []string
@@ -94,8 +95,15 @@ type ghNode struct {
 	// it has beyond events, counted in totalCount but never sent.
 	hiddenEvents int
 	// nullRequests sends its review requests as null with no error, as a
-	// nullable connection GitHub could not fill may be sent.
-	nullRequests bool
+	// nullable connection GitHub could not fill may be sent; nullAssignees does
+	// the same for its assignees.
+	nullRequests  bool
+	nullAssignees bool
+	// assigneeError makes GitHub fail its first assignee alone, sending it as
+	// null inside an otherwise whole list.
+	assigneeError bool
+	// assigneeNull sends the first assignee as null with no error beside it.
+	assigneeNull bool
 	// closedSince makes a search find it open and its detail read it closed,
 	// as when it closes between the two queries.
 	closedSince bool
@@ -153,6 +161,14 @@ type ghEvent struct {
 	kind  string
 	login string
 	at    time.Duration
+	// byBot makes a bot the one who asked for the review, where a person does
+	// otherwise; byNone sends no one, as GitHub may for an actor it cannot
+	// resolve, since the field is nullable.
+	byBot  bool
+	byNone bool
+	// badTime sends a time that does not parse; a login of "-" sends no
+	// requested reviewer.
+	badTime bool
 }
 
 // viewer is the login the fake's token belongs to.
@@ -274,7 +290,7 @@ func (g *githubFake) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ids, ok := req.variables["ids"].([]any); ok {
-		g.detail(w, ids)
+		g.detail(w, req.query, ids)
 		return
 	}
 	if strings.Contains(req.query, "viewer {") {
@@ -588,8 +604,10 @@ func (n ghNode) id() string {
 
 // detail answers a query for nodes by global id with what tells a reply owed
 // from one answered, in the shape github.com sends it: an id it does not hold
-// is null, with an error naming its index.
-func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
+// is null, with an error naming its index. Who asked for a review, as
+// requestedBy, and a pull request's assignees are sent only to a query asking
+// for them, as github.com sends only what is asked for.
+func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 	actor := func(login string, bot bool) map[string]any {
 		if bot {
 			return map[string]any{"__typename": "Bot", "login": login}
@@ -608,6 +626,9 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 		return map[string]any{"totalCount": len(nodes) + hidden, "nodes": nodes}
 	}
 	reviewer := func(who string) map[string]any {
+		if who == "-" {
+			return nil
+		}
 		if slug, ok := strings.CutPrefix(who, "team:"); ok {
 			return map[string]any{"__typename": "Team", "slug": slug}
 		}
@@ -639,7 +660,7 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				author = viewer
 			}
 		}
-		doc["author"] = actor(author, false)
+		doc["author"] = actor(author, n.authorBot)
 		if n.authorError {
 			doc["author"] = nil
 			errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "author"}, "message": "Something went wrong while executing your query."})
@@ -649,7 +670,17 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 		for _, e := range n.events {
 			switch e.kind {
 			case "review_requested":
-				events = append(events, map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)})
+				ev := map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)}
+				if e.badTime {
+					ev["createdAt"] = "not a time"
+				}
+				if strings.Contains(query, "requestedBy: actor") {
+					ev["requestedBy"] = map[string]any{"__typename": map[bool]string{false: "User", true: "Bot"}[e.byBot]}
+					if e.byNone {
+						ev["requestedBy"] = nil
+					}
+				}
+				events = append(events, ev)
 			case "mentioned":
 				events = append(events, map[string]any{"__typename": "MentionedEvent", "createdAt": stamp(e.at), "actor": actor(e.login, false)})
 			default:
@@ -663,6 +694,23 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				requests = append(requests, map[string]any{"requestedReviewer": reviewer(who)})
 			}
 			doc["reviewRequests"] = map[string]any{"totalCount": len(requests), "nodes": requests}
+			if strings.Contains(query, "assignees(") {
+				assignees := make([]any, 0, 1)
+				if n.assigned {
+					assignees = append(assignees, map[string]any{"login": viewer})
+				}
+				doc["assignees"] = map[string]any{"totalCount": len(assignees), "nodes": assignees}
+				if n.nullAssignees {
+					doc["assignees"] = nil
+				}
+				if n.assigneeNull && len(assignees) > 0 {
+					assignees[0] = nil
+				}
+				if n.assigneeError && len(assignees) > 0 {
+					assignees[0] = nil
+					errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "assignees", "nodes", 0}, "message": "Something went wrong while executing your query."})
+				}
+			}
 			if n.nullRequests {
 				doc["reviewRequests"] = nil
 			}
