@@ -200,6 +200,38 @@ func TestViewRendersASavedReadout(t *testing.T) {
 	}
 }
 
+// TestViewRendersAReadoutSavedBeforeAutomated pins that a readout saved by a
+// lookout that predates an awaiting entry's automated field still draws, as
+// readout.v1 promises for a field it gains.
+func TestViewRendersAReadoutSavedBeforeAutomated(t *testing.T) {
+	f := newFixture(t)
+	f.write("personal.yml", withAsks)
+	f.supplied("tracker.json", suppliedDoc("tracker", []any{item("ABC-1", time.Hour, nil)}, nil))
+	f.supplied("asks.json", awaitingDoc("asks", []any{entry("T-1", "mentioned", time.Hour, nil, nil)}, nil))
+	_, saved, _ := f.run("read", "--json")
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(saved), &doc); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := doc["awaiting"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("awaiting = %v, want one entry to strip", doc["awaiting"])
+	}
+	for _, e := range entries {
+		delete(e.(map[string]any), "automated")
+	}
+	file := filepath.Join(t.TempDir(), "saved.json")
+	if err := os.WriteFile(file, []byte(mustJSON(t, doc)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	path, _ := f.viewPage("--readout", file)
+
+	if filepath.Base(filepath.Dir(path)) != "personal" {
+		t.Errorf("path = %q, want it under the readout's setting", path)
+	}
+}
+
 func TestViewRefusesAReadoutItCannotTrust(t *testing.T) {
 	valid := func(t *testing.T) map[string]any {
 		f := newFixture(t)

@@ -43,7 +43,8 @@ const (
 	// stays under maxResponse.
 	detailChunk = 25
 	// recordBytes bounds one record a detail query returns, as JSON: an
-	// author's type and login, a time, and a review's state.
+	// author's type and login, a time, and a review's state, or an event's
+	// type and time with a reviewer's type and login and a requester's type.
 	recordBytes = 256
 )
 
@@ -78,7 +79,7 @@ reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename 
 latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
 reviewThreads(last: ` + strconv.Itoa(threadsBound) + `) { totalCount nodes { isResolved comments(last: ` + strconv.Itoa(threadCommentsBound) + `) { totalCount nodes { author { __typename login } createdAt } } } }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
-timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
+timelineItems(last: ` + strconv.Itoa(eventsBound) + `, itemTypes: [REVIEW_REQUESTED_EVENT, MENTIONED_EVENT]) { totalCount nodes { __typename ... on ReviewRequestedEvent { createdAt requestedBy: actor { __typename } requestedReviewer { __typename ... on User { login } } } ... on MentionedEvent { createdAt actor { login } } } }
 }
 ... on Issue { id number title url state createdAt lastEditedAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
 comments(last: ` + strconv.Itoa(commentsBound) + `) { totalCount nodes { author { __typename login } createdAt lastEditedAt } }
@@ -143,9 +144,12 @@ type thread struct {
 	TimelineItems *struct {
 		TotalCount int `json:"totalCount"`
 		Nodes      []struct {
-			Typename          string `json:"__typename"`
-			CreatedAt         string `json:"createdAt"`
-			Actor             *actor `json:"actor"`
+			Typename  string `json:"__typename"`
+			CreatedAt string `json:"createdAt"`
+			Actor     *actor `json:"actor"`
+			// RequestedBy is who asked for a review, read as its type alone,
+			// which is all that tells automation from a person.
+			RequestedBy       *actor `json:"requestedBy"`
 			RequestedReviewer *actor `json:"requestedReviewer"`
 		} `json:"nodes"`
 	} `json:"timelineItems"`
@@ -335,9 +339,9 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 	}
 
 	horizon := now.Add(health.ClockTolerance)
-	add := func(t thread, kind string, askedAt time.Time, answeredAt *time.Time) {
+	add := func(t thread, kind string, askedAt time.Time, answeredAt *time.Time, byAutomation bool) {
 		id := t.itemID()
-		a := readout.Awaiting{ID: id + ":" + kind, Title: t.Title, Kind: kind, AskedAt: askedAt, AnsweredAt: answeredAt}
+		a := readout.Awaiting{ID: id + ":" + kind, Title: t.Title, Kind: kind, AskedAt: askedAt, AnsweredAt: answeredAt, Automated: byAutomation}
 		if subject != "" {
 			a.Subject = subject + ":" + id
 		}
@@ -380,7 +384,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 			out.Health.Lower(health.Degraded, reason)
 			detail(t.itemID() + ": " + why)
 		}
-		add(t, kind, updated, nil)
+		add(t, kind, updated, nil, false)
 	}
 	// unread reports what a thread's detail lacks to tell whether it is owed.
 	unread := func(t thread, what string) {
@@ -427,13 +431,13 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					keep(t, kind, health.GitHubFailed, "github.com sent no review requests or events of it, so the review asked of you is dated when it last moved")
 					continue
 				}
-				at, listed, located := reviewRequest(t, login)
+				at, by, listed, located := reviewRequest(t, login)
 				switch {
 				case !listed:
 				case !located:
 					keep(t, kind, health.Truncated, "github.com lists a review asked of you that lookout could not find in what it reads of the thread")
 				default:
-					add(t, kind, at, nil)
+					add(t, kind, at, nil, automated(t, by))
 				}
 			case kindMentioned:
 				if t.Comments == nil || t.TimelineItems == nil || (pr && (t.Reviews == nil || t.ReviewThreads == nil)) {
@@ -449,7 +453,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 						out.Health.Lower(health.Degraded, health.Truncated)
 						detail(t.itemID() + ": lookout could not tell who mentioned you, so a bot's mention may show as a person's")
 					}
-					add(t, kind, at, answered)
+					add(t, kind, at, answered, false)
 				}
 			}
 		}
@@ -462,7 +466,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					detail(t.itemID() + ": more reviewers than the " + strconv.Itoa(reviewersBound) + " lookout reads")
 				}
 				if at, answered, ok := changesRequested(t, login); ok {
-					add(t, kindChangesRequested, at, answered)
+					add(t, kindChangesRequested, at, answered, false)
 				}
 			}
 			if c := t.ReviewThreads; c == nil {
@@ -478,7 +482,7 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					detail(t.itemID() + ": a review thread whose latest " + strconv.Itoa(threadCommentsBound) + " comments are a bot's, so who spoke last before them is unread")
 				}
 				if ok {
-					add(t, kindReplied, at, answered)
+					add(t, kindReplied, at, answered, false)
 				}
 			}
 		}
@@ -653,9 +657,10 @@ func nodeIndex(e gqlError) (int, bool) {
 }
 
 // reviewRequest reports when the latest direct request for login's review was
-// made: listed says GitHub still asks it of them, located that the request was
-// found among the events read. A request read off a team never counts.
-func reviewRequest(t thread, login string) (at time.Time, listed, located bool) {
+// made, and by whom: listed says GitHub still asks it of them, located that the
+// request was found among the events read. A request read off a team never
+// counts.
+func reviewRequest(t thread, login string) (at time.Time, by *actor, listed, located bool) {
 	if t.ReviewRequests != nil {
 		listed = slices.ContainsFunc(t.ReviewRequests.Nodes, func(n struct {
 			RequestedReviewer *actor `json:"requestedReviewer"`
@@ -664,18 +669,32 @@ func reviewRequest(t thread, login string) (at time.Time, listed, located bool) 
 		})
 		// A list longer than what was read may hold the user further on.
 		if !listed && t.ReviewRequests.TotalCount > len(t.ReviewRequests.Nodes) {
-			return time.Time{}, true, false
+			return time.Time{}, nil, true, false
 		}
 	}
 	if !listed {
-		return time.Time{}, false, false
+		return time.Time{}, nil, false, false
 	}
 	for _, e := range timeline(t) {
 		if e.Typename == "ReviewRequestedEvent" && e.RequestedReviewer.is(login) && e.at.After(at) {
-			at = e.at
+			at, by = e.at, e.RequestedBy
 		}
 	}
-	return at, true, !at.IsZero()
+	return at, by, true, !at.IsZero()
+}
+
+// automated reports whether a review request made by by, on the pull request
+// t, is one no person is waiting on: automation opened the pull request and
+// asked for the review, as when a code-owners rule names a reviewer for a
+// dependency bot's pull request. GitHub records that request with the pull
+// request's opener as the one who asked, as public dependency-bot pull
+// requests showed; were that to change, such requests would show among the
+// asks people make rather than go missing. A person's request on a bot's pull
+// request, such as an agent's, is waiting on that person, and a bot's request
+// on a person's pull request on its author, so neither is marked. Where either
+// is unread, a person may be waiting, so the request is not marked either.
+func automated(t thread, by *actor) bool {
+	return t.Author != nil && t.Author.Typename == "Bot" && by != nil && by.Typename == "Bot"
 }
 
 // mention reports the latest mention of login someone may be waiting on, and
@@ -865,6 +884,7 @@ func replied(t thread, login string) (at time.Time, answered *time.Time, ok, und
 type event struct {
 	Typename          string
 	Actor             *actor
+	RequestedBy       *actor
 	RequestedReviewer *actor
 	at                time.Time
 }
@@ -876,7 +896,7 @@ func timeline(t thread) []event {
 	out := make([]event, 0, len(t.TimelineItems.Nodes))
 	for _, n := range t.TimelineItems.Nodes {
 		if at := parseTime(n.CreatedAt); !at.IsZero() {
-			out = append(out, event{n.Typename, n.Actor, n.RequestedReviewer, at})
+			out = append(out, event{n.Typename, n.Actor, n.RequestedBy, n.RequestedReviewer, at})
 		}
 	}
 	return out

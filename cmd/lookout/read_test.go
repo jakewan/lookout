@@ -165,6 +165,16 @@ type awaitingEntryDoc struct {
 	Attrs       map[string]any `json:"attrs"`
 	Workstreams []string       `json:"workstreams"`
 	Unplaced    bool           `json:"unplaced"`
+	// Automated is a pointer so a spec can tell a field left out from false.
+	Automated *bool `json:"automated"`
+}
+
+// automated gives e's automated field as a spec reports it, absent included.
+func (e awaitingEntryDoc) automated() string {
+	if e.Automated == nil {
+		return "absent"
+	}
+	return map[bool]string{false: "false", true: "true"}[*e.Automated]
 }
 
 // linkDoc is one relation between two workstreams and the items behind it.

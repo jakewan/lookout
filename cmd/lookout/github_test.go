@@ -75,8 +75,9 @@ type ghNode struct {
 	reviewRequested bool
 	mentioned       bool
 	// author is its author's login; empty is alice for one she authored and
-	// bob otherwise.
-	author string
+	// bob otherwise. authorBot makes GitHub type that author a bot.
+	author    string
+	authorBot bool
 	// requested is who GitHub lists as asked to review it: a login, or
 	// team:<slug> for a team.
 	requested []string
@@ -153,6 +154,10 @@ type ghEvent struct {
 	kind  string
 	login string
 	at    time.Duration
+	// byBot makes a bot the one who asked for the review, where a person does
+	// otherwise; byNone sends no one, as GitHub does for a deleted account.
+	byBot  bool
+	byNone bool
 }
 
 // viewer is the login the fake's token belongs to.
@@ -274,7 +279,7 @@ func (g *githubFake) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ids, ok := req.variables["ids"].([]any); ok {
-		g.detail(w, ids)
+		g.detail(w, req.query, ids)
 		return
 	}
 	if strings.Contains(req.query, "viewer {") {
@@ -588,8 +593,10 @@ func (n ghNode) id() string {
 
 // detail answers a query for nodes by global id with what tells a reply owed
 // from one answered, in the shape github.com sends it: an id it does not hold
-// is null, with an error naming its index.
-func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
+// is null, with an error naming its index. Who asked for a review is sent only
+// to a query asking for it, as requestedBy, as github.com sends only what is
+// asked for.
+func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 	actor := func(login string, bot bool) map[string]any {
 		if bot {
 			return map[string]any{"__typename": "Bot", "login": login}
@@ -639,7 +646,7 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 				author = viewer
 			}
 		}
-		doc["author"] = actor(author, false)
+		doc["author"] = actor(author, n.authorBot)
 		if n.authorError {
 			doc["author"] = nil
 			errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "author"}, "message": "Something went wrong while executing your query."})
@@ -649,7 +656,14 @@ func (g *githubFake) detail(w http.ResponseWriter, ids []any) {
 		for _, e := range n.events {
 			switch e.kind {
 			case "review_requested":
-				events = append(events, map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)})
+				ev := map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)}
+				if strings.Contains(query, "requestedBy: actor") {
+					ev["requestedBy"] = map[string]any{"__typename": map[bool]string{false: "User", true: "Bot"}[e.byBot]}
+					if e.byNone {
+						ev["requestedBy"] = nil
+					}
+				}
+				events = append(events, ev)
 			case "mentioned":
 				events = append(events, map[string]any{"__typename": "MentionedEvent", "createdAt": stamp(e.at), "actor": actor(e.login, false)})
 			default:

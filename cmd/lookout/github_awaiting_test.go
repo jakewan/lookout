@@ -122,6 +122,78 @@ func TestReadListsGitHubRepliesOwed(t *testing.T) {
 			t.Errorf("search %q reaches an owner on another host", q)
 		}
 	}
+	for _, e := range *doc.Awaiting {
+		if e.Automated == nil || *e.Automated {
+			t.Errorf("%s: automated = %s, want false: a person is waiting on each", e.ID, e.automated())
+		}
+	}
+}
+
+// TestReadMarksAReviewAutomationAsked pins which review requests are marked
+// automated: those a bot asked for on a pull request a bot opened, such as a
+// code-owners request on a dependency bump. Each is still owed, so it is
+// listed; where lookout cannot tell who asked, or a person may be waiting, it
+// is left unmarked, among the asks people make.
+func TestReadMarksAReviewAutomationAsked(t *testing.T) {
+	byBot := ghEvent{kind: "review_requested", login: viewer, at: 3 * time.Hour, byBot: true}
+	byPerson := ghEvent{kind: "review_requested", login: viewer, at: time.Hour}
+	pr := func(bot bool, events ...ghEvent) ghNode {
+		n := ghNode{
+			pr: true, repo: "alice/app", number: 7, title: "Bump lib", state: "OPEN", updated: time.Hour,
+			reviewRequested: true, requested: []string{viewer}, events: events,
+		}
+		if bot {
+			n.author, n.authorBot = "dependabot", true
+		}
+		return n
+	}
+	with := func(n ghNode, edit func(*ghNode)) ghNode {
+		edit(&n)
+		return n
+	}
+	cases := []struct {
+		name      string
+		node      ghNode
+		kind      string
+		automated bool
+		healthy   bool
+	}{
+		{"a bot's request on a bot's pull request", pr(true, byBot), "review_requested", true, true},
+		{"a person's request on a bot's pull request", pr(true, byPerson), "review_requested", false, true},
+		{"a bot's request on a person's pull request", pr(false, byBot), "review_requested", false, true},
+		{"a person's request on a person's pull request", pr(false, byPerson), "review_requested", false, true},
+		{"a person's request after a bot's on a bot's pull request", pr(true, byBot, byPerson), "review_requested", false, true},
+		{"a request GitHub sends no requester for", pr(true, ghEvent{kind: "review_requested", login: viewer, at: time.Hour, byNone: true}), "review_requested", false, true},
+		{"a person's mention on a bot's pull request", with(pr(true), func(n *ghNode) {
+			n.reviewRequested, n.requested, n.mentioned = false, nil, true
+			n.comments = []ghComment{{login: "bob", at: time.Hour}}
+			n.events = []ghEvent{mentionIn(time.Hour)}
+		}), "mentioned", false, true},
+		{"a bot's pull request whose detail is refused", with(pr(true, byBot), func(n *ghNode) { n.detailRefused = true }), "review_requested", false, false},
+		{"a bot's pull request GitHub sends no review requests for", with(pr(true, byBot), func(n *ghNode) { n.nullRequests = true }), "review_requested", false, false},
+		{"a bot's pull request whose request is not among the events read", with(pr(true, byBot), func(n *ghNode) { n.events = nil }), "review_requested", false, false},
+		{"a pull request whose author GitHub fails to send", with(pr(true, byBot), func(n *ghNode) { n.authorError = true }), "review_requested", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.write("personal.yml", asksOnly)
+			f.withGitHub(tc.node)
+
+			doc := f.read()
+
+			id := "asks:alice/app#7:" + tc.kind
+			if got := awaitingIDs(doc); !slices.Equal(got, []string{id}) {
+				t.Fatalf("awaiting = %v, want %s alone: an ask automation made is still owed", got, id)
+			}
+			if e := (*doc.Awaiting)[0]; e.Automated == nil || *e.Automated != tc.automated {
+				t.Errorf("automated = %s, want %v", e.automated(), tc.automated)
+			}
+			if h := doc.health(t, "asks"); (h.Status == "ok") != tc.healthy {
+				t.Errorf("health = %+v, want healthy %v", h, tc.healthy)
+			}
+		})
+	}
 }
 
 // TestReadClearsAnsweredGitHubAsks pins what counts as an answer, and what

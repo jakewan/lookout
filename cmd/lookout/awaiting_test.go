@@ -106,6 +106,13 @@ func TestReadListsOnlyTheRepliesStillOwed(t *testing.T) {
 	if e.Subject != nil || len(e.Workstreams) != 0 || e.Unplaced {
 		t.Errorf("subject = %v, workstreams = %v, unplaced = %v, want an entry about nothing lookout holds", e.Subject, e.Workstreams, e.Unplaced)
 	}
+	// awaiting.v1 has no way to mark an ask automation made, so a supplied
+	// entry is written unmarked rather than left without the field.
+	for _, e := range *doc.Awaiting {
+		if e.Automated == nil || *e.Automated {
+			t.Errorf("%s: automated = %s, want false", e.ID, e.automated())
+		}
+	}
 	if h := doc.health(t, "asks"); h.Status != "ok" || h.RecordCount != 5 {
 		t.Errorf("health = %+v, want ok, counting every entry the file holds", h)
 	}

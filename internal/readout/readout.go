@@ -59,6 +59,9 @@ type Awaiting struct {
 	Subject string
 	Links   json.RawMessage
 	Attrs   json.RawMessage
+	// Automated marks an ask no person is waiting on: a review automation asked
+	// for on a pull request automation opened.
+	Automated bool
 }
 
 // waiting reports whether a is still owed as of now: the user has not answered
@@ -83,6 +86,9 @@ type AwaitingEntry struct {
 	Attrs       json.RawMessage `json:"attrs"`
 	Workstreams []string        `json:"workstreams"`
 	Unplaced    bool            `json:"unplaced"`
+	// Automated is always written, false included, so a renderer can tell an
+	// unmarked entry from one written by a lookout that predates the field.
+	Automated bool `json:"automated"`
 }
 
 // Scope is what a setting admits from an input lookout reads itself.
@@ -502,7 +508,7 @@ func Build(cfg *config.Config, readings map[string]Reading, dismissed map[string
 			if !a.waiting(now) {
 				continue
 			}
-			e := AwaitingEntry{Input: in.Name, ID: a.ID, Title: a.Title, Kind: a.Kind, AskedAt: a.AskedAt.UTC(), Subject: a.Subject, Links: a.Links, Attrs: a.Attrs, Workstreams: make([]string, 0)}
+			e := AwaitingEntry{Input: in.Name, ID: a.ID, Title: a.Title, Kind: a.Kind, AskedAt: a.AskedAt.UTC(), Subject: a.Subject, Links: a.Links, Attrs: a.Attrs, Automated: a.Automated, Workstreams: make([]string, 0)}
 			if a.AnsweredAt != nil {
 				answered := a.AnsweredAt.UTC()
 				e.AnsweredAt = &answered
