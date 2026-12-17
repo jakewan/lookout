@@ -599,13 +599,16 @@ type failedAt struct {
 // element is set aside, and the rest still tell what they ask. A list that
 // stands behind an ask the search found, review requests, comments or events,
 // is unread whole wherever it fails, since any element of it may hold that
-// ask or its answer.
+// ask or its answer; so is a pull request's list of assignees, any of whom may
+// be the user.
 func (t *thread) unread(failed []failedAt) {
 	drop := map[string]map[int]bool{}
 	for _, f := range failed {
 		switch f.field {
 		case "reviewRequests":
 			t.ReviewRequests = nil
+		case "assignees":
+			t.Assignees = nil
 		case "comments":
 			t.Comments = nil
 		case "timelineItems":
@@ -668,8 +671,11 @@ func nodeIndex(e gqlError) (int, bool) {
 
 // reviewRequest reports when the latest direct request for login's review was
 // made: listed says GitHub still asks it of them, located that the request was
-// found among the events read, and byBots that every such request read was a
-// bot's. A request read off a team never counts.
+// found among the events read, and byBots that every request read that may be
+// for them was a bot's. A request read off a team never counts. One whose
+// reviewer is unread may be for the user, and one whose time is unread still
+// says who asked, so either is weighed for byBots though neither dates the
+// request.
 func reviewRequest(t thread, login string) (at time.Time, byBots, listed, located bool) {
 	if t.ReviewRequests != nil {
 		listed = slices.ContainsFunc(t.ReviewRequests.Nodes, func(n struct {
@@ -686,14 +692,18 @@ func reviewRequest(t thread, login string) (at time.Time, byBots, listed, locate
 		return time.Time{}, false, false, false
 	}
 	byBots = true
+	if t.TimelineItems != nil {
+		for _, n := range t.TimelineItems.Nodes {
+			if n.Typename != "ReviewRequestedEvent" || (n.RequestedReviewer != nil && !n.RequestedReviewer.is(login)) {
+				continue
+			}
+			if n.RequestedBy == nil || n.RequestedBy.Typename != "Bot" {
+				byBots = false
+			}
+		}
+	}
 	for _, e := range timeline(t) {
-		if e.Typename != "ReviewRequestedEvent" || !e.RequestedReviewer.is(login) {
-			continue
-		}
-		if e.RequestedBy == nil || e.RequestedBy.Typename != "Bot" {
-			byBots = false
-		}
-		if e.at.After(at) {
+		if e.Typename == "ReviewRequestedEvent" && e.RequestedReviewer.is(login) && e.at.After(at) {
 			at = e.at
 		}
 	}

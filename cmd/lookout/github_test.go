@@ -99,6 +99,9 @@ type ghNode struct {
 	// the same for its assignees.
 	nullRequests  bool
 	nullAssignees bool
+	// assigneeError makes GitHub fail its first assignee alone, sending it as
+	// null inside an otherwise whole list.
+	assigneeError bool
 	// closedSince makes a search find it open and its detail read it closed,
 	// as when it closes between the two queries.
 	closedSince bool
@@ -161,6 +164,9 @@ type ghEvent struct {
 	// resolve, since the field is nullable.
 	byBot  bool
 	byNone bool
+	// badTime sends a time that does not parse; a login of "-" sends no
+	// requested reviewer.
+	badTime bool
 }
 
 // viewer is the login the fake's token belongs to.
@@ -618,6 +624,9 @@ func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 		return map[string]any{"totalCount": len(nodes) + hidden, "nodes": nodes}
 	}
 	reviewer := func(who string) map[string]any {
+		if who == "-" {
+			return nil
+		}
 		if slug, ok := strings.CutPrefix(who, "team:"); ok {
 			return map[string]any{"__typename": "Team", "slug": slug}
 		}
@@ -660,6 +669,9 @@ func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 			switch e.kind {
 			case "review_requested":
 				ev := map[string]any{"__typename": "ReviewRequestedEvent", "createdAt": stamp(e.at), "requestedReviewer": reviewer(e.login)}
+				if e.badTime {
+					ev["createdAt"] = "not a time"
+				}
 				if strings.Contains(query, "requestedBy: actor") {
 					ev["requestedBy"] = map[string]any{"__typename": map[bool]string{false: "User", true: "Bot"}[e.byBot]}
 					if e.byNone {
@@ -688,6 +700,10 @@ func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 				doc["assignees"] = map[string]any{"totalCount": len(assignees), "nodes": assignees}
 				if n.nullAssignees {
 					doc["assignees"] = nil
+				}
+				if n.assigneeError && len(assignees) > 0 {
+					assignees[0] = nil
+					errs = append(errs, map[string]any{"type": "INTERNAL", "path": []any{"nodes", i, "assignees", "nodes", 0}, "message": "Something went wrong while executing your query."})
 				}
 			}
 			if n.nullRequests {
