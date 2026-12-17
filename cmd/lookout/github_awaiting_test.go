@@ -163,6 +163,12 @@ func TestReadMarksAReviewAutomationAsked(t *testing.T) {
 		{"a bot's request on a person's pull request", pr(false, byBot), "review_requested", false, true},
 		{"a person's request on a person's pull request", pr(false, byPerson), "review_requested", false, true},
 		{"a person's request after a bot's on a bot's pull request", pr(true, byBot, byPerson), "review_requested", false, true},
+		{"a bot's request after a person's on a bot's pull request", pr(true, ghEvent{kind: "review_requested", login: viewer, at: 5 * time.Hour}, byBot), "review_requested", false, true},
+		// A coding agent assigns the person who delegated its work and asks
+		// them to review it; GitHub attributes that pull request to them.
+		{"a bot's request on a bot's pull request you're assigned to", with(pr(true, byBot), func(n *ghNode) { n.assigned = true }), "review_requested", false, true},
+		{"a bot's pull request GitHub sends no assignees for", with(pr(true, byBot), func(n *ghNode) { n.nullAssignees = true }), "review_requested", false, true},
+		{"two bots' requests on a bot's pull request", pr(true, ghEvent{kind: "review_requested", login: viewer, at: 5 * time.Hour, byBot: true}, byBot), "review_requested", true, true},
 		{"a request GitHub sends no requester for", pr(true, ghEvent{kind: "review_requested", login: viewer, at: time.Hour, byNone: true}), "review_requested", false, true},
 		{"a person's mention on a bot's pull request", with(pr(true), func(n *ghNode) {
 			n.reviewRequested, n.requested, n.mentioned = false, nil, true

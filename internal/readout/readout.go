@@ -59,8 +59,8 @@ type Awaiting struct {
 	Subject string
 	Links   json.RawMessage
 	Attrs   json.RawMessage
-	// Automated marks an ask no person is waiting on: a review automation asked
-	// for on a pull request automation opened.
+	// Automated marks an ask lookout can tell no person is waiting on, such as
+	// a review a code-owners rule asks for on a dependency bot's pull request.
 	Automated bool
 }
 

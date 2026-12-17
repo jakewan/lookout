@@ -30,7 +30,11 @@ const (
 // a list longer than it reads. Comments and reviews beyond theirs can hide
 // only an answer, so an ask shows waiting rather than going missing.
 const (
-	requestsBound       = 100
+	requestsBound = 100
+	// assigneesBound reads every assignee a pull request can have: GitHub's
+	// documentation of assignees caps them at 10. Were the cap raised, a list
+	// longer than this would leave an ask unmarked rather than hidden.
+	assigneesBound      = 10
 	reviewersBound      = 100
 	reviewsBound        = 50
 	threadsBound        = 50
@@ -74,6 +78,7 @@ var detailQuery = `query($ids: [ID!]!) {
 nodes(ids: $ids) {
 __typename
 ... on PullRequest { id number title url state createdAt lastEditedAt updatedAt repository { nameWithOwner owner { login } } author { __typename login }
+assignees(first: ` + strconv.Itoa(assigneesBound) + `) { totalCount nodes { login } }
 reviewRequests(first: ` + strconv.Itoa(requestsBound) + `) { totalCount nodes { requestedReviewer { __typename ... on User { login } } } }
 reviews(last: ` + strconv.Itoa(reviewsBound) + `) { nodes { author { __typename login } state submittedAt } }
 latestOpinionatedReviews(first: ` + strconv.Itoa(reviewersBound) + `) { totalCount nodes { author { __typename login } state submittedAt } }
@@ -106,6 +111,11 @@ type thread struct {
 	UpdatedAt    string     `json:"updatedAt"`
 	Repository   repository `json:"repository"`
 	Author       *actor     `json:"author"`
+	// Assignees is present only on a pull request's detail answer.
+	Assignees *struct {
+		TotalCount int      `json:"totalCount"`
+		Nodes      []*actor `json:"nodes"`
+	} `json:"assignees"`
 	// ReviewRequests lists who is asked to review now. GitHub's documentation
 	// of requested reviewers says one who submits a review is no longer
 	// requested; were it otherwise, a review given would keep waiting.
@@ -431,13 +441,13 @@ func (r *Reader) ReadAwaiting(ctx context.Context, in config.Input, sc readout.S
 					keep(t, kind, health.GitHubFailed, "github.com sent no review requests or events of it, so the review asked of you is dated when it last moved")
 					continue
 				}
-				at, by, listed, located := reviewRequest(t, login)
+				at, byBots, listed, located := reviewRequest(t, login)
 				switch {
 				case !listed:
 				case !located:
 					keep(t, kind, health.Truncated, "github.com lists a review asked of you that lookout could not find in what it reads of the thread")
 				default:
-					add(t, kind, at, nil, automated(t, by))
+					add(t, kind, at, nil, automated(t, login, byBots))
 				}
 			case kindMentioned:
 				if t.Comments == nil || t.TimelineItems == nil || (pr && (t.Reviews == nil || t.ReviewThreads == nil)) {
@@ -657,10 +667,10 @@ func nodeIndex(e gqlError) (int, bool) {
 }
 
 // reviewRequest reports when the latest direct request for login's review was
-// made, and by whom: listed says GitHub still asks it of them, located that the
-// request was found among the events read. A request read off a team never
-// counts.
-func reviewRequest(t thread, login string) (at time.Time, by *actor, listed, located bool) {
+// made: listed says GitHub still asks it of them, located that the request was
+// found among the events read, and byBots that every such request read was a
+// bot's. A request read off a team never counts.
+func reviewRequest(t thread, login string) (at time.Time, byBots, listed, located bool) {
 	if t.ReviewRequests != nil {
 		listed = slices.ContainsFunc(t.ReviewRequests.Nodes, func(n struct {
 			RequestedReviewer *actor `json:"requestedReviewer"`
@@ -669,32 +679,54 @@ func reviewRequest(t thread, login string) (at time.Time, by *actor, listed, loc
 		})
 		// A list longer than what was read may hold the user further on.
 		if !listed && t.ReviewRequests.TotalCount > len(t.ReviewRequests.Nodes) {
-			return time.Time{}, nil, true, false
+			return time.Time{}, false, true, false
 		}
 	}
 	if !listed {
-		return time.Time{}, nil, false, false
+		return time.Time{}, false, false, false
 	}
+	byBots = true
 	for _, e := range timeline(t) {
-		if e.Typename == "ReviewRequestedEvent" && e.RequestedReviewer.is(login) && e.at.After(at) {
-			at, by = e.at, e.RequestedBy
+		if e.Typename != "ReviewRequestedEvent" || !e.RequestedReviewer.is(login) {
+			continue
+		}
+		if e.RequestedBy == nil || e.RequestedBy.Typename != "Bot" {
+			byBots = false
+		}
+		if e.at.After(at) {
+			at = e.at
 		}
 	}
-	return at, by, true, !at.IsZero()
+	return at, byBots, true, !at.IsZero()
 }
 
-// automated reports whether a review request made by by, on the pull request
-// t, is one no person is waiting on: automation opened the pull request and
-// asked for the review, as when a code-owners rule names a reviewer for a
-// dependency bot's pull request. GitHub records that request with the pull
-// request's opener as the one who asked, as public dependency-bot pull
-// requests showed; were that to change, such requests would show among the
-// asks people make rather than go missing. A person's request on a bot's pull
-// request, such as an agent's, is waiting on that person, and a bot's request
-// on a person's pull request on its author, so neither is marked. Where either
-// is unread, a person may be waiting, so the request is not marked either.
-func automated(t thread, by *actor) bool {
-	return t.Author != nil && t.Author.Typename == "Bot" && by != nil && by.Typename == "Bot"
+// automated reports whether a review requested of login on the pull request t
+// is one lookout can tell no person is waiting on: automation opened the pull
+// request, every request for login's review read was automation's, and login
+// is not among its assignees, as when a code-owners rule names a reviewer for
+// a dependency bot's pull request. GitHub recorded such requests with the bot
+// that opened the pull request as the one who asked, as public Dependabot pull
+// requests showed; where it records a person instead, as it may when a person
+// marks a bot's draft ready for review, the request shows among the asks
+// people make rather than going missing.
+//
+// A coding agent's pull request is a bot's too, but GitHub's documentation of
+// its agents attributes one a person delegated to that person, and the agent
+// asks that person to review it; on public agent pull requests it also
+// assigned them, which is all the API shows of the attribution. So an
+// assignment keeps the request unmarked, as it does a bot's pull request a
+// repository assigns to the user. Any person's request may be waiting on that
+// person, and a bot's request on a person's pull request on its author, so
+// neither is marked; nor is one whose author, requesters or assignees are
+// unread.
+func automated(t thread, login string, byBots bool) bool {
+	if t.Author == nil || t.Author.Typename != "Bot" || !byBots || t.Assignees == nil {
+		return false
+	}
+	if t.Assignees.TotalCount > len(t.Assignees.Nodes) {
+		return false
+	}
+	return !slices.ContainsFunc(t.Assignees.Nodes, func(a *actor) bool { return a.is(login) })
 }
 
 // mention reports the latest mention of login someone may be waiting on, and

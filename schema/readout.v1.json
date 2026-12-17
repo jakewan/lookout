@@ -409,7 +409,7 @@
           "type": "boolean"
         },
         "automated": {
-          "description": "Whether no person is waiting on the ask: true where automation opened a pull request and asked for the user's review on it, as a code-owners rule does on a dependency bot's pull request. Such a reply is still owed, since the pull request usually cannot merge without the review, so a renderer shows these entries as a group of their own beside the asks people make, with their number, and never hides them. false means the entry is not marked so: a person may be waiting, lookout could not tell who asked, or the entry came from an awaiting.v1 file, which has no way to mark it. A readout from a lookout that predates this field omits it, and one that has it always writes it.",
+          "description": "Whether lookout marked the ask as automation's rather than a person's: true where a bot opened a pull request that is not assigned to the user and every request for the user's review on it was a bot's, as a code-owners rule makes on a dependency bot's pull request, so no person is waiting on the answer. Such a reply is still owed, since the pull request usually cannot merge without the review, so a renderer shows these entries as a group of their own beneath the asks people make, with their number, and never hides them. false means the entry is not marked so: a person may be waiting, lookout could not tell, or the entry came from an awaiting.v1 file, which has no way to mark it. A readout from a lookout that predates this field omits it, and one that has it always writes it.",
           "type": "boolean"
         }
       }

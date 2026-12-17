@@ -95,8 +95,10 @@ type ghNode struct {
 	// it has beyond events, counted in totalCount but never sent.
 	hiddenEvents int
 	// nullRequests sends its review requests as null with no error, as a
-	// nullable connection GitHub could not fill may be sent.
-	nullRequests bool
+	// nullable connection GitHub could not fill may be sent; nullAssignees does
+	// the same for its assignees.
+	nullRequests  bool
+	nullAssignees bool
 	// closedSince makes a search find it open and its detail read it closed,
 	// as when it closes between the two queries.
 	closedSince bool
@@ -155,7 +157,8 @@ type ghEvent struct {
 	login string
 	at    time.Duration
 	// byBot makes a bot the one who asked for the review, where a person does
-	// otherwise; byNone sends no one, as GitHub does for a deleted account.
+	// otherwise; byNone sends no one, as GitHub may for an actor it cannot
+	// resolve, since the field is nullable.
 	byBot  bool
 	byNone bool
 }
@@ -593,9 +596,9 @@ func (n ghNode) id() string {
 
 // detail answers a query for nodes by global id with what tells a reply owed
 // from one answered, in the shape github.com sends it: an id it does not hold
-// is null, with an error naming its index. Who asked for a review is sent only
-// to a query asking for it, as requestedBy, as github.com sends only what is
-// asked for.
+// is null, with an error naming its index. Who asked for a review, as
+// requestedBy, and a pull request's assignees are sent only to a query asking
+// for them, as github.com sends only what is asked for.
 func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 	actor := func(login string, bot bool) map[string]any {
 		if bot {
@@ -677,6 +680,16 @@ func (g *githubFake) detail(w http.ResponseWriter, query string, ids []any) {
 				requests = append(requests, map[string]any{"requestedReviewer": reviewer(who)})
 			}
 			doc["reviewRequests"] = map[string]any{"totalCount": len(requests), "nodes": requests}
+			if strings.Contains(query, "assignees(") {
+				assignees := make([]any, 0, 1)
+				if n.assigned {
+					assignees = append(assignees, map[string]any{"login": viewer})
+				}
+				doc["assignees"] = map[string]any{"totalCount": len(assignees), "nodes": assignees}
+				if n.nullAssignees {
+					doc["assignees"] = nil
+				}
+			}
 			if n.nullRequests {
 				doc["reviewRequests"] = nil
 			}
